@@ -1,5 +1,5 @@
 import type { LanguageAdapter } from "../languages/languageAdapter";
-import { buildMarkerSuffix, isLogLine, stripMarker } from "./logMarker";
+import { buildMarkerSuffix, stripMarker } from "./logMarker";
 import type {
 	DocumentSnapshot,
 	EditPlan,
@@ -17,19 +17,15 @@ export type SelectionMode = "insert" | "toggle";
 export type CommandMode = SelectionMode | "toggle-all";
 
 /** 删除整行时连同它的换行符一起去掉; 末行没有后继换行, 就吃掉它前面的那个. */
-function deleteRangeForLine(snapshot: DocumentSnapshot, index: number): OffsetRange {
-	const line = snapshot.lineAt(index);
-	if (index + 1 < snapshot.lineCount) {
-		return { start: line.start, end: snapshot.lineAt(index + 1).start };
+function deleteRangeForLines(snapshot: DocumentSnapshot, first: number, last: number): OffsetRange {
+	const start = snapshot.lineAt(first).start;
+	if (last + 1 < snapshot.lineCount) {
+		return { start, end: snapshot.lineAt(last + 1).start };
 	}
-	if (index > 0) {
-		return { start: snapshot.lineAt(index - 1).end, end: line.end };
-	}
-	return { start: line.start, end: line.end };
-}
-
-function overlaps(a: OffsetRange, b: OffsetRange): boolean {
-	return a.start < b.end && b.start < a.end;
+	return {
+		start: first > 0 ? snapshot.lineAt(first - 1).end : start,
+		end: snapshot.lineAt(last).end,
+	};
 }
 
 /**
@@ -55,24 +51,10 @@ export function planEdits(
 	const edits: PlannedEdit[] = [];
 	const deletedLines = new Set<number>();
 	const usedAnchors = new Set<number>();
-	const deletedRanges: OffsetRange[] = [];
 	let firstReason: UnsupportedCode | null = null;
 
 	const noteReason = (code: UnsupportedCode): void => {
 		firstReason ??= code;
-	};
-
-	const pushDelete = (lineIndex: number): void => {
-		if (deletedLines.has(lineIndex)) {
-			return;
-		}
-		const range = deleteRangeForLine(snapshot, lineIndex);
-		if (deletedRanges.some(existing => overlaps(existing, range))) {
-			return;
-		}
-		deletedLines.add(lineIndex);
-		deletedRanges.push(range);
-		edits.push({ kind: "delete", range });
 	};
 
 	/**
@@ -86,14 +68,14 @@ export function planEdits(
 		if (adjacent < 0 || adjacent >= snapshot.lineCount) {
 			return null;
 		}
-		return isLogLine(snapshot.lineAt(adjacent).text, pattern) ? adjacent : null;
+		return adapter.managedLog(snapshot, adjacent) ? adjacent : null;
 	};
 
 	for (const selection of selections) {
 		if (mode === "toggle") {
 			const cursorLine = snapshot.lineOf(selection.active);
-			if (isLogLine(snapshot.lineAt(cursorLine).text, pattern)) {
-				pushDelete(cursorLine);
+			if (adapter.managedLog(snapshot, cursorLine)) {
+				deletedLines.add(cursorLine);
 				continue;
 			}
 		}
@@ -117,7 +99,7 @@ export function planEdits(
 		const existingLog = adjacentLogLine(anchor);
 		if (mode === "toggle" && existingLog !== null) {
 			usedAnchors.add(anchor.offset);
-			pushDelete(existingLog);
+			deletedLines.add(existingLog);
 			continue;
 		}
 
@@ -148,21 +130,13 @@ export function planEdits(
 		});
 	}
 
-	return { edits, firstReason };
-}
-
-/** 已被注释掉的日志行需要删掉的字符数(注释符加至多一个空格); 不是注释行返回 null. */
-function commentedLength(
-	lineText: string,
-	indentLength: number,
-	commentPrefix: string
-): number | null {
-	const rest = lineText.slice(indentLength);
-	if (!rest.startsWith(commentPrefix)) {
-		return null;
+	const ordered = [...deletedLines].sort((a, b) => a - b);
+	for (let index = 0; index < ordered.length; index++) {
+		const first = ordered[index];
+		while (ordered[index + 1] === ordered[index] + 1) index++;
+		edits.push({ kind: "delete", range: deleteRangeForLines(snapshot, first, ordered[index]) });
 	}
-	const after = rest.slice(commentPrefix.length);
-	return commentPrefix.length + (after.startsWith(" ") ? 1 : 0);
+	return { edits, firstReason };
 }
 
 /**
@@ -173,20 +147,12 @@ function commentedLength(
  * 行尾 marker 不受影响, 之后仍能被单条 Toggle 识别.
  */
 export function planToggleAllLogs(snapshot: DocumentSnapshot, adapter: LanguageAdapter): EditPlan {
-	const pattern = adapter.markerPattern();
 	const commentPrefix = adapter.commentPrefix;
 	const targets: { offset: number; commented: number | null }[] = [];
 
 	for (let index = 0; index < snapshot.lineCount; index++) {
-		const line = snapshot.lineAt(index);
-		if (!isLogLine(line.text, pattern)) {
-			continue;
-		}
-		const indentLength = /^[ \t]*/.exec(line.text)![0].length;
-		targets.push({
-			offset: line.start + indentLength,
-			commented: commentedLength(line.text, indentLength, commentPrefix),
-		});
+		const target = adapter.managedLog(snapshot, index);
+		if (target) targets.push(target);
 	}
 
 	if (targets.length === 0) {

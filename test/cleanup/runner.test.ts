@@ -73,12 +73,24 @@ describe("skipReason", () => {
 
 describe("isCommandNotFound", () => {
 	it("只认 executeCommand 的未注册错误", () => {
-		expect(isCommandNotFound(new Error("command 'foo.bar' not found"))).toBe(true);
+		expect(isCommandNotFound(new Error("command 'foo.bar' not found"), "foo.bar")).toBe(true);
 		expect(isCommandNotFound(new Error("permission denied"))).toBe(false);
 	});
 });
 
 describe("runSteps", () => {
+	it("只有目标或列明的准备命令缺失时才跳过", async () => {
+		const run = seam({
+			inner: () => Promise.reject(new Error("command 'internal.helper' not found")),
+			prepare: () =>
+				Promise.reject(new Error("command 'agentsVoice.showTranscripts' not found")),
+		});
+		const summary = await runSteps(run, [
+			step("inner"),
+			step("prepare", { prepare: "voiceTranscripts" }),
+		]);
+		expect(summary.results.map(result => result.status)).toEqual(["failed", "skipped"]);
+	});
 	it("单条出错不中断后续, 并分别计入跳过与失败", async () => {
 		const run = seam({
 			missing: () => Promise.reject(new Error("command 'missing' not found")),

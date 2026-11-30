@@ -24,14 +24,18 @@ export interface ApplyPlan {
 
 export interface FsSeam {
 	exists(path: string): boolean;
-	readText(path: string): string;
 	readBytes(path: string): Uint8Array;
-	writeText(path: string, text: string): void;
-	copy(from: string, to: string): void;
+	writeBytes(path: string, bytes: Uint8Array, mode: number): void;
+	link(from: string, to: string): void;
 	rename(from: string, to: string): void;
 	remove(path: string): void;
 	list(dir: string): string[];
-	ensureDir(path: string): void;
+	mode(path: string): number;
+	resolve(path: string): string;
+	acquireLock(path: string): void;
+	removeDir(path: string): void;
+	temporaryDir(parent: string, prefix: string): string;
+	privateStagingDir(parent: string): string;
 }
 
 export type OutcomeKind =
@@ -54,7 +58,7 @@ export interface Outcome {
 	cleaned: number;
 	/** `read-failed` 与 `write-failed` 的错误首行。 */
 	detail?: string;
-	/** `permission-denied` 且有待写内容时的暂存路径; restore 没有暂存文件, 因此为 undefined。 */
+	/** 权限不足时保留的独立暂存文件。 */
 	stagedPath?: string;
 	/** `permission-denied` 时交给用户自己执行的等价命令。 */
 	command?: string;

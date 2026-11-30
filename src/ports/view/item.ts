@@ -83,7 +83,7 @@ export function createProcessItem(
 		vscode.TreeItemCollapsibleState.Collapsed
 	) as vscode.TreeItem & { entry?: ProcessEntry };
 
-	const ports = entry.listeners.map(listener => listener.port).join(", ");
+	const ports = [...new Set(entry.listeners.map(listener => listener.port))].join(", ");
 	const marks: string[] = [ports];
 	if (entry.origin === "workspace") marks.push(vscode.l10n.t("this workspace"));
 	const blocked = blockedLabel(entry);

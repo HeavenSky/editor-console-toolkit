@@ -1,3 +1,4 @@
+import { runChecked } from "./scan/exec";
 import type { RunCommand } from "./types";
 
 /**
@@ -18,10 +19,10 @@ const MAX_DEPTH = 16;
  * 通用: 取输出里的第一个整数。
  */
 export function parsePpid(stdout: string): number | null {
-	const match = /(\d+)/.exec(stdout.trim());
+	const match = /^(\d+)$/.exec(stdout.trim());
 	if (!match) return null;
 	const ppid = Number(match[1]);
-	return Number.isInteger(ppid) && ppid > 0 ? ppid : null;
+	return Number.isSafeInteger(ppid) ? ppid : null;
 }
 
 /** 查询单个进程的父进程; Windows 没有 `ps`, 走 PowerShell。 */
@@ -33,7 +34,7 @@ function ppidCommand(pid: number, platform: NodeJS.Platform): [string, string[]]
 				"-NoProfile",
 				"-NonInteractive",
 				"-Command",
-				`(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').ParentProcessId`,
+				`$ErrorActionPreference = 'Stop'; (Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').ParentProcessId`,
 			],
 		];
 	}
@@ -43,32 +44,31 @@ function ppidCommand(pid: number, platform: NodeJS.Platform): [string, string[]]
 /**
  * 收集 `pid` 自身与它的全部祖先。
  *
- * 任何一步取不到父进程就停下并返回已收集到的部分 —— 保护名单短一点只是少保护几个进程,
- * 而抛错会让整个视图不可用。
+ * 查询中断时保留已经确认的祖先, 但在链补齐前禁止发信号。
  */
 export async function collectAncestors(
 	pid: number,
 	run: RunCommand,
 	platform: NodeJS.Platform = process.platform
-): Promise<Set<number>> {
-	const ancestors = new Set<number>([pid]);
+): Promise<{ pids: ReadonlySet<number>; complete: boolean }> {
+	const pids = new Set<number>([pid]);
 	let current = pid;
 
 	for (let depth = 0; depth < MAX_DEPTH; depth += 1) {
-		let ppid: number | null = null;
+		let ppid: number | null;
 		try {
 			const [file, args] = ppidCommand(current, platform);
-			const { stdout } = await run(file, args);
+			const { stdout } = await runChecked(run, file, args);
 			ppid = parsePpid(stdout);
 		} catch {
-			break;
+			return { pids, complete: false };
 		}
 
-		// init (1) 之上没有可保护的东西; 已见过的 pid 说明链成环。
-		if (ppid === null || ppid === 1 || ancestors.has(ppid)) break;
-		ancestors.add(ppid);
+		if (ppid === null || pids.has(ppid)) return { pids, complete: false };
+		if (ppid === 0 || (platform !== "win32" && ppid === 1)) return { pids, complete: true };
+		pids.add(ppid);
 		current = ppid;
 	}
 
-	return ancestors;
+	return { pids, complete: false };
 }

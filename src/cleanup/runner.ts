@@ -1,3 +1,4 @@
+import { PREPARE_COMMAND } from "./types";
 import type { ExtensionState, RunSeam, SkipReason, Step, StepResult, Summary } from "./types";
 
 /**
@@ -25,9 +26,10 @@ export function skipReason(step: Step, state: ExtensionState | undefined): SkipR
 }
 
 /** `executeCommand` 对未注册命令抛出的错误形如 `command 'x' not found`。 */
-export function isCommandNotFound(error: unknown): boolean {
+export function isCommandNotFound(error: unknown, ...expected: (string | undefined)[]): boolean {
 	const message = error instanceof Error ? error.message : String(error);
-	return /command '[^']*' not found/.test(message);
+	const missing = /^command '([^']+)' not found$/.exec(message)?.[1];
+	return missing !== undefined && expected.includes(missing);
 }
 
 function firstLine(error: unknown): string {
@@ -70,7 +72,10 @@ async function runStep(seam: RunSeam, step: Step): Promise<StepResult> {
 		}
 		return { step, status: "done" };
 	} catch (error) {
-		if (isCommandNotFound(error)) return { step, status: "skipped", reason: "not-found" };
+		const prepare = step.prepare === undefined ? undefined : PREPARE_COMMAND[step.prepare];
+		if (isCommandNotFound(error, step.id, prepare)) {
+			return { step, status: "skipped", reason: "not-found" };
+		}
 		return { step, status: "failed", detail: firstLine(error) };
 	}
 }

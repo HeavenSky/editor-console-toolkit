@@ -1,10 +1,16 @@
 import {
-	copyFileSync,
 	existsSync,
-	mkdirSync,
+	chmodSync,
+	closeSync,
+	linkSync,
+	lstatSync,
+	mkdtempSync,
+	openSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
 	renameSync,
+	rmdirSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -21,14 +27,12 @@ import type { FsSeam } from "./types";
  */
 export const realFs: FsSeam = {
 	exists: path => existsSync(path),
-	readText: path => readFileSync(path, "utf8"),
 	readBytes: path => readFileSync(path),
-	writeText: (path, text) => {
-		writeFileSync(path, text, "utf8");
+	writeBytes: (path, bytes, mode) => {
+		writeFileSync(path, bytes, { flag: "wx", mode });
+		if (process.platform !== "win32") chmodSync(path, mode);
 	},
-	copy: (from, to) => {
-		copyFileSync(from, to);
-	},
+	link: (from, to) => linkSync(from, to),
 	rename: (from, to) => {
 		renameSync(from, to);
 	},
@@ -36,15 +40,32 @@ export const realFs: FsSeam = {
 		unlinkSync(path);
 	},
 	list: dir => readdirSync(dir),
-	ensureDir: path => {
-		mkdirSync(path, { recursive: true });
+	mode: path => {
+		const stat = lstatSync(path);
+		if (!stat.isFile()) throw new Error("Expected a regular file");
+		return stat.mode & 0o777;
+	},
+	resolve: path => realpathSync(path),
+	acquireLock: path => {
+		closeSync(openSync(path, "wx", 0o600));
+	},
+	removeDir: path => {
+		rmdirSync(path);
+	},
+	temporaryDir: (parent, prefix) => mkdtempSync(join(realpathSync(parent), prefix)),
+	privateStagingDir: parent => {
+		const root = realpathSync(parent);
+		const stat = lstatSync(root);
+		if (
+			!stat.isDirectory() ||
+			(process.getuid !== undefined &&
+				((stat.uid !== 0 && stat.uid !== process.getuid()) ||
+					((stat.mode & 0o022) !== 0 && (stat.mode & 0o1000) === 0)))
+		) {
+			throw new Error("The temporary folder has unsafe ownership or permissions.");
+		}
+		return mkdtempSync(join(root, "editor-console-toolkit-"));
 	},
 };
 
-/**
- * 权限不足时的暂存目录。
- *
- * 走到这条路径就说明安装目录不可写, 所以暂存必须落在用户一定能写的地方; 路径固定而不是
- * 随机, 这样提示里给出的手动命令是可复述, 可复查的。
- */
-export const stagingDir = join(tmpdir(), "editor-console-toolkit");
+export const stagingDir = tmpdir();

@@ -81,34 +81,3 @@ export function staleBackups(entries: string[], version: string): string[] {
 			entry !== current
 	);
 }
-
-const quote = (path: string): string => `"${path}"`;
-
-/** 复制一个文件的等价命令; 只用于展示与复制, 本插件从不执行它。 */
-function copyCommand(platform: string, from: string, to: string): string {
-	return platform === "win32"
-		? `copy /Y ${quote(from)} ${quote(to)}`
-		: `sudo cp ${quote(from)} ${quote(to)}`;
-}
-
-/**
- * 权限不足时, 用户自己执行即可完成修复的命令。
- *
- * `backupToCreate` 为 `undefined` 表示备份已经存在, 此时只需要写回 `product.json`。
- */
-export function manualApplyCommand(
-	platform: string,
-	paths: { product: string; staged: string; backupToCreate?: string }
-): string {
-	const write = copyCommand(platform, paths.staged, paths.product);
-	if (paths.backupToCreate === undefined) return write;
-	return `${copyCommand(platform, paths.product, paths.backupToCreate)} && ${write}`;
-}
-
-/** 权限不足时, 用户自己执行即可完成还原的命令。 */
-export function manualRestoreCommand(
-	platform: string,
-	paths: { product: string; backup: string }
-): string {
-	return copyCommand(platform, paths.backup, paths.product);
-}

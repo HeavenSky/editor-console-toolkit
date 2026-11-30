@@ -1,5 +1,7 @@
+import { runChecked } from "./scan/exec";
+import { parsePsIdentity, readLinuxStart } from "./scan/identity";
 import { parseJsonArray } from "./scan/win32";
-import type { RunCommand, SendSignal } from "./types";
+import type { Listener, RunCommand, SendSignal } from "./types";
 
 /**
  * 进程终止层。
@@ -24,6 +26,7 @@ export interface KillTarget {
 	expectedCreated: string;
 	/** 仅用于结果展示。 */
 	name: string;
+	listeners: Listener[];
 }
 
 export type KillOutcome =
@@ -49,6 +52,8 @@ export interface KillDeps {
 	wait: (ms: number) => Promise<void>;
 	platform: NodeJS.Platform;
 	killTimeout: number;
+	canSignal: (target: KillTarget, stage: "terminate" | "force") => Promise<boolean>;
+	readLinuxStart?: (pid: number) => Promise<string | null>;
 }
 
 const POWERSHELL_ARGS = ["-NoProfile", "-NonInteractive", "-Command"];
@@ -66,6 +71,7 @@ type IdentityRead =
 
 const WIN32_IDENTITY_SCRIPT = (pid: number): string =>
 	[
+		"$ErrorActionPreference = 'Stop'",
 		`$process = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'`,
 		"if ($null -eq $process) { exit 0 }",
 		"  $created = if ($null -ne $process.CreationDate) { $process.CreationDate.ToString('o') } else { $null }",
@@ -80,33 +86,51 @@ function parseWin32Identity(stdout: string): { command: string; created: string 
 }
 
 /** 读取进程当前的命令行与创建标识; 进程确定不存在时返回 absent, 查询本身失败时返回 failed。 */
-async function readIdentity(
-	pid: number,
-	run: RunCommand,
-	platform: NodeJS.Platform
-): Promise<IdentityRead> {
+async function readIdentity(pid: number, deps: KillDeps): Promise<IdentityRead> {
+	const { run, platform } = deps;
 	try {
 		if (platform === "win32") {
-			const result = await run("powershell.exe", [
+			const result = await runChecked(run, "powershell.exe", [
 				...POWERSHELL_ARGS,
 				WIN32_IDENTITY_SCRIPT(pid),
 			]);
 			const identity = parseWin32Identity(result.stdout);
-			if (!identity || identity.command === "") return { kind: "absent" };
+			if (!identity) return { kind: "absent" };
+			if (identity.command.trim() === "") {
+				return { kind: "failed", detail: "process command line unavailable" };
+			}
 			if (identity.created === null || identity.created === "") {
 				return { kind: "failed", detail: "process creation identity unavailable" };
 			}
 			return { kind: "present", command: identity.command, created: identity.created };
 		}
 
-		const commandResult = await run("ps", ["-ww", "-o", "args=", "-p", String(pid)]);
-		const command = commandResult.stdout.trim();
-		if (command === "") return { kind: "absent" };
-
-		const createdResult = await run("ps", ["-ww", "-o", "lstart=", "-p", String(pid)]);
-		const created = createdResult.stdout.trim();
-		if (created === "") return { kind: "absent" };
-		return { kind: "present", command, created };
+		if (platform === "linux") {
+			const start = deps.readLinuxStart ?? readLinuxStart;
+			const before = await start(pid);
+			const output = await runChecked(
+				run,
+				"ps",
+				["-ww", "-o", "args=", "-p", String(pid)],
+				true
+			);
+			if (output.code === 1) return { kind: "absent" };
+			const command = output.stdout.trim();
+			const after = await start(pid);
+			if (before && before === after && command)
+				return { kind: "present", command, created: before };
+		} else {
+			const output = await runChecked(
+				run,
+				"ps",
+				["-ww", "-o", "lstart=,args=", "-p", String(pid)],
+				true
+			);
+			if (output.code === 1) return { kind: "absent" };
+			const identity = parsePsIdentity(output.stdout);
+			if (identity) return { kind: "present", ...identity };
+		}
+		return { kind: "failed", detail: "process identity unavailable or changed while reading" };
 	} catch (error) {
 		return { kind: "failed", detail: error instanceof Error ? error.message : String(error) };
 	}
@@ -150,7 +174,16 @@ async function waitForExit(
 }
 
 async function killOne(target: KillTarget, deps: KillDeps): Promise<KillReport> {
-	const firstRead = await readIdentity(target.pid, deps.run, deps.platform);
+	if (!Number.isSafeInteger(target.pid) || target.pid <= 1 || target.pid === process.pid) {
+		return { target, outcome: "failed", detail: "protected process" };
+	}
+	if (!(await deps.canSignal(target, "terminate")))
+		return {
+			target,
+			outcome: "failed",
+			detail: "process protection unavailable or target protected",
+		};
+	const firstRead = await readIdentity(target.pid, deps);
 
 	// 查询本身失败 —— 无法校验身份, 宁可报失败也不盲发信号。
 	if (firstRead.kind === "failed") {
@@ -169,7 +202,7 @@ async function killOne(target: KillTarget, deps: KillDeps): Promise<KillReport> 
 
 	try {
 		if (deps.platform === "win32") {
-			await deps.run("taskkill", ["/PID", String(target.pid)]);
+			await runChecked(deps.run, "taskkill", ["/PID", String(target.pid)]);
 		} else {
 			deps.sendSignal(target.pid, "SIGTERM");
 		}
@@ -188,7 +221,13 @@ async function killOne(target: KillTarget, deps: KillDeps): Promise<KillReport> 
 
 	// 升级 SIGKILL 前重新校验身份: 等待窗口最长有 killTimeout 秒, PID 可能已
 	// 被系统复用给别的进程。身份改变或无法读取时停止发送信号。
-	const secondRead = await readIdentity(target.pid, deps.run, deps.platform);
+	if (!(await deps.canSignal(target, "force")))
+		return {
+			target,
+			outcome: "failed",
+			detail: "process protection unavailable or target protected",
+		};
+	const secondRead = await readIdentity(target.pid, deps);
 	if (secondRead.kind === "failed") {
 		return { target, outcome: "failed", detail: secondRead.detail };
 	}
@@ -202,7 +241,7 @@ async function killOne(target: KillTarget, deps: KillDeps): Promise<KillReport> 
 
 	try {
 		if (deps.platform === "win32") {
-			await deps.run("taskkill", ["/F", "/PID", String(target.pid)]);
+			await runChecked(deps.run, "taskkill", ["/F", "/PID", String(target.pid)]);
 		} else {
 			deps.sendSignal(target.pid, "SIGKILL");
 		}

@@ -33,10 +33,20 @@ describe("resolveSelection 空选择", () => {
 		expect(expr(text, caretIn(text, "user"))).toBe("user");
 	});
 
-	it("不跨行吸收", () => {
+	it("跨行成员链需要显式选择", () => {
 		const text = "const a = obj\n  .value;";
-		// 光标在第二行的 value 上, 行首的 `.` 之前没有同行标识符, 因此不吸收。
-		expect(expr(text, caretIn(text, "value"))).toBe("value");
+		expect(reason(text, caretIn(text, "value"))).toBe("empty-target");
+	});
+
+	it("保留 Unicode 标识符和受支持的可选成员链", () => {
+		const text = "const value = café?.name;";
+		expect(expr(text, caretIn(text, "caf"))).toBe("café");
+		const cursor = caretIn(text, "name");
+		expect(resolveSelection(snap(text), cursor, "$", true)).toMatchObject({
+			expression: "café?.name",
+		});
+		expect(reason(text, cursor)).toBe("empty-target");
+		expect(reason("get().name", caretIn("get().name", "name"))).toBe("empty-target");
 	});
 
 	it("identifierExtra 把 $ 并入标识符字符集 (PHP)", () => {

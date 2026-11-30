@@ -1,14 +1,15 @@
 import type { Listener, ProcessEntry, RunCommand, ScanOptions } from "../types";
 import { mergeListeners } from "./address";
+import { runChecked } from "./exec";
 
 /**
- * Windows 采集: 两次 PowerShell 调用, 全程 JSON。
+ * Windows 采集使用 PowerShell JSON。第二次端点采样前后的进程创建标识必须一致。
  *
  * 刻意不用 `wmic`: 它在新版 Windows 上已被弃用, 而且 `/format:csv` 的输出在命令行本身
  * 含逗号时会错列 —— 用 `split(',')` 解析 CommandLine 是不可能正确的。`ConvertTo-Json`
  * 没有这个问题。
  *
- * 第二次调用只查第一步拿到的那几个 PID (`-Filter`), 不拉全量进程表, 因此可以承受
+ * 进程详情只查端点采样拿到的那些 PID (`-Filter`), 不拉全量进程表, 因此可以承受
  * 逐进程 `GetOwner` 的开销来拿到所属用户。
  */
 
@@ -77,7 +78,7 @@ export function buildEntries(
 			user: process?.UserName ?? "",
 			name: process?.Name ?? "",
 			command: process?.CommandLine ?? process?.Name ?? "",
-			created: process?.Created ?? null,
+			created: process?.CommandLine?.trim() && process.Created ? process.Created : null,
 			cwd: null,
 			etime: process?.Elapsed ?? "",
 			listeners: [listener],
@@ -124,22 +125,42 @@ function processScript(pids: number[]): string {
 
 export async function scanWin32(run: RunCommand, options: ScanOptions): Promise<ProcessEntry[]> {
 	const tcpScript =
-		"Get-NetTCPConnection -State Listen | Select-Object LocalAddress,LocalPort,OwningProcess | ConvertTo-Json -Compress";
+		"$ErrorActionPreference = 'Stop'; Get-NetTCPConnection | Where-Object State -eq Listen | Select-Object LocalAddress,LocalPort,OwningProcess | ConvertTo-Json -Compress";
 	const udpScript =
-		"Get-NetUDPEndpoint | Select-Object LocalAddress,LocalPort,OwningProcess | ConvertTo-Json -Compress";
+		"$ErrorActionPreference = 'Stop'; Get-NetUDPEndpoint | Select-Object LocalAddress,LocalPort,OwningProcess | ConvertTo-Json -Compress";
 
-	const tcpResult = await run("powershell.exe", [...POWERSHELL_ARGS, tcpScript]);
-	const tcp = parseJsonArray<RawEndpoint>(tcpResult.stdout);
-
-	let udp: RawEndpoint[] = [];
-	if (options.includeUdp) {
-		const udpResult = await run("powershell.exe", [...POWERSHELL_ARGS, udpScript]);
-		udp = parseJsonArray<RawEndpoint>(udpResult.stdout);
-	}
+	const powerShell = async <T>(script: string): Promise<T[]> =>
+		parseJsonArray<T>(
+			(await runChecked(run, "powershell.exe", [...POWERSHELL_ARGS, script])).stdout
+		);
+	const readEndpoints = async () => {
+		const tcp = await powerShell<RawEndpoint>(tcpScript);
+		const udp = options.includeUdp ? await powerShell<RawEndpoint>(udpScript) : [];
+		return { tcp, udp };
+	};
+	const { tcp, udp } = await readEndpoints();
 
 	const pids = [...new Set([...tcp, ...udp].map(item => item.OwningProcess).filter(Boolean))];
 	if (pids.length === 0) return [];
 
-	const processResult = await run("powershell.exe", [...POWERSHELL_ARGS, processScript(pids)]);
-	return buildEntries(tcp, udp, parseJsonArray<RawProcess>(processResult.stdout));
+	const processes = await powerShell<RawProcess>(
+		"$ErrorActionPreference = 'Stop';\n" + processScript(pids)
+	);
+	if (processes.length === 0) return buildEntries(tcp, udp, []);
+	const current = await readEndpoints();
+	const filter = pids.map(pid => `ProcessId=${pid}`).join(" or ");
+	const confirmed = await powerShell<Pick<RawProcess, "ProcessId" | "Created" | "CommandLine">>(
+		`$ErrorActionPreference = 'Stop'; Get-CimInstance Win32_Process -Filter '${filter}' | ForEach-Object {` +
+			" [pscustomobject]@{ ProcessId = $_.ProcessId; CommandLine = $_.CommandLine;" +
+			" Created = if ($_.CreationDate) { $_.CreationDate.ToString('o') } else { $null } } } | ConvertTo-Json -Compress"
+	);
+	const identity = new Map(confirmed.map(row => [row.ProcessId, row]));
+	return buildEntries(
+		current.tcp,
+		current.udp,
+		processes.filter(row => {
+			const after = identity.get(row.ProcessId);
+			return after?.Created === row.Created && after?.CommandLine === row.CommandLine;
+		})
+	);
 }

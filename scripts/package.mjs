@@ -13,23 +13,22 @@
  */
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import yauzl from "yauzl";
 import deriveAllowlist from "./lib/vsix-allowlist.mjs";
 
 const ROOT = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 const OUT_DIR = join(ROOT, "artifacts");
 
 // execFileSync 默认不设超时, 子进程卡住会让打包永远挂着而不是失败退出 —— 在 CI 上表现为
-// job 跑到 runner 超时, 看不出卡在哪一步。vsce 要压缩整个包并访问 marketplace 元数据, 取宽值;
-// unzip 只读本地已经落盘的 vsix, 短值足够。
+// job 跑到 runner 超时, 看不出卡在哪一步。vsce 要压缩整个包并访问 marketplace 元数据, 取宽值。
 const VSCE_TIMEOUT_MS = 10 * 60_000;
-const UNZIP_TIMEOUT_MS = 60_000;
 
 /**
  * 跑一个子进程, 失败时连同它的输出一起报出来再退出。
  *
- * 原来这两处调用都没有 catch: 子进程一失败就是一段带 Node 栈的未捕获异常, 看不出是哪一步挂的。
  * execFileSync 只会把 stderr 拼进 error.message, 所以这里补 stdout 并按 message 已有内容去重;
  * stdio: "inherit" 的调用两个字段都是 null, 输出早已直接落到终端, 只剩一行失败标签。
  */
@@ -87,11 +86,13 @@ function listFiles(dir, prefix = "") {
 
 // ── 打包 ────────────────────────────────────────────────────
 mkdirSync(OUT_DIR, { recursive: true });
-const vsce = join(ROOT, "node_modules", ".bin", "vsce");
+const require = createRequire(import.meta.url);
+const vsce = require.resolve("@vscode/vsce/vsce");
 
 runChild(
 	"vsce package",
 	[
+		process.execPath,
 		vsce,
 		"package",
 		"--out",
@@ -118,15 +119,17 @@ const allowed = deriveAllowlist({
 });
 
 // ── 断言包内容 ──────────────────────────────────────────────
-const listing = runChild("unzip -l", ["unzip", "-l", target], {
-	encoding: "utf8",
-	timeout: UNZIP_TIMEOUT_MS,
-});
-const entries = listing
-	.split("\n")
-	.map(line => line.trim().split(/\s+/).slice(3).join(" "))
-	.filter(name => name.startsWith("extension/"))
-	.map(name => name.slice("extension/".length));
+const zip = await yauzl.openPromise(target, { strictFileNames: true });
+const entries = [];
+try {
+	for await (const { fileName } of zip.eachEntry()) {
+		if (fileName.startsWith("extension/") && !fileName.endsWith("/")) {
+			entries.push(fileName.slice("extension/".length));
+		}
+	}
+} finally {
+	zip.close();
+}
 
 const problems = [];
 for (const name of allowed) {

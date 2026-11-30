@@ -47,11 +47,10 @@ describe("buildEntries", () => {
 		expect(node?.created).toBe("2025-11-01T12:33:00.0000000+08:00");
 	});
 
-	it("按 OwningProcess 聚合并合并 v4/v6 同端口", () => {
+	it("按 OwningProcess 聚合并保留 v4/v6 同端口绑定", () => {
 		const entries = buildEntries(tcp, udp, processes);
 		const svchost = entries.find(entry => entry.pid === 880);
-		// 0.0.0.0:135 与 :::135 合并成一条。
-		expect(svchost?.listeners).toHaveLength(1);
+		expect(svchost?.listeners.map(listener => listener.address)).toEqual(["0.0.0.0", "::"]);
 	});
 
 	it("UDP 端点带上 UDP 协议", () => {
@@ -105,17 +104,18 @@ describe("scanWin32", () => {
 		},
 	];
 
-	it("includeUdp 关闭时只发两条命令", async () => {
+	it("includeUdp 关闭时两次端点采样都只查 TCP", async () => {
 		const { run, calls } = fakeRun(responses);
 		await scanWin32(run, { includeUdp: false });
-		expect(calls).toHaveLength(2);
+		expect(calls).toHaveLength(4);
 		expect(calls.every(call => call.file === "powershell.exe")).toBe(true);
+		expect(calls.some(call => call.args[3].includes("Get-NetUDPEndpoint"))).toBe(false);
 	});
 
 	it("includeUdp 开启时额外查 UDP", async () => {
 		const { run, calls } = fakeRun(responses);
 		const entries = await scanWin32(run, { includeUdp: true });
-		expect(calls).toHaveLength(3);
+		expect(calls).toHaveLength(6);
 		expect(entries.find(entry => entry.pid === 41802)?.listeners).toHaveLength(3);
 	});
 

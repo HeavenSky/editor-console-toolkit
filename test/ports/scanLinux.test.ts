@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { parseNetstat, parsePsDetails, parseSs, scanLinux } from "../../src/ports/scan/linux";
-import { parsePsIdentities } from "../../src/ports/scan/identity";
+import { parseLinuxStart } from "../../src/ports/scan/identity";
 import { fakeRun, fixture } from "./fakeRun";
 
 /**
@@ -12,14 +12,17 @@ import { fakeRun, fixture } from "./fakeRun";
 describe("parseSs", () => {
 	it("取第 4 列作为本地地址", () => {
 		const rows = parseSs(fixture("linux-ss-tcp.txt"), "TCP");
-		expect(rows.map(row => row.listener.port)).toEqual([5432, 80, 80, 22, 5173]);
+		expect(rows.map(row => row.listener.port)).toEqual([5432, 80, 80, 80, 80, 22, 5173]);
 		expect(rows[0].listener.address).toBe("127.0.0.1");
 	});
 
-	it("从 users:((...)) 取第一个 pid 与进程名", () => {
+	it("从 users:((...)) 保留共享套接字的每个持有者", () => {
 		const rows = parseSs(fixture("linux-ss-tcp.txt"), "TCP");
 		expect(rows[1].pid).toBe(1234);
 		expect(rows[1].name).toBe("nginx");
+		expect(new Set(rows.filter(row => row.listener.port === 80).map(row => row.pid)).size).toBe(
+			2
+		);
 	});
 
 	it("非 root 缺 users:((...)) 时保留条目, pid 记为 null", () => {
@@ -31,7 +34,7 @@ describe("parseSs", () => {
 
 	it("IPv6 的 [::] 被归一化", () => {
 		const rows = parseSs(fixture("linux-ss-tcp.txt"), "TCP");
-		expect(rows[2].listener.address).toBe("::");
+		expect(rows.some(row => row.listener.address === "::")).toBe(true);
 	});
 });
 
@@ -72,11 +75,10 @@ describe("parsePsDetails", () => {
 	});
 });
 
-describe("parsePsIdentities", () => {
-	it("把 pid 后的 lstart 整体当创建标识", () => {
-		const identities = parsePsIdentities("41802 Sat Nov  1 12:33:00 2025\n901 bad?\n");
-		expect(identities.get(41802)).toBe("Sat Nov  1 12:33:00 2025");
-		expect(identities.get(901)).toBe("bad?");
+describe("parseLinuxStart", () => {
+	it("按字段读取启动时钟值, 容许进程名包含右括号", () => {
+		expect(parseLinuxStart("42 (worker ) x) S " + "0 ".repeat(18) + "12345 5")).toBe("12345");
+		expect(parseLinuxStart("invalid")).toBeNull();
 	});
 });
 
@@ -91,15 +93,6 @@ describe("scanLinux", () => {
 			stdout: "",
 		},
 		{
-			match: (file: string, args: string[]) => file === "ps" && args.includes("pid=,lstart="),
-			stdout: [
-				" 1201 Sat Nov  1 03:13:12 2025",
-				" 1234 Sat Nov  1 03:13:12 2025",
-				"  901 Sat Nov  1 03:13:12 2025",
-				"41802 Sat Nov  1 12:33:00 2025",
-			].join("\n"),
-		},
-		{
 			match: (file: string) => file === "ps",
 			stdout: [
 				" 1201  1100 postgres 03-19:03:13 /usr/lib/postgresql/16/bin/postgres",
@@ -108,26 +101,35 @@ describe("scanLinux", () => {
 				"41802 41799 sky             12:33 node vite --host --port 5173",
 			].join("\n"),
 		},
-		{ match: (file: string) => file === "readlink", stdout: "/srv/app\n" },
 	];
+	const cwd = async () => "/srv/app";
+	const start = async (pid: number) => String(pid + 10000);
 
-	it("把同一 pid 的多个端口聚合成一条", async () => {
+	it("把同一 PID 的绑定聚合为一个进程, 保留地址", async () => {
 		const { run } = fakeRun(responses);
-		const entries = await scanLinux(run, { includeUdp: false });
+		const entries = await scanLinux(run, { includeUdp: false }, cwd, start);
 		const nginx = entries.find(entry => entry.pid === 1234);
-		// 0.0.0.0:80 与 [::]:80 合并成一条。
-		expect(nginx?.listeners).toHaveLength(1);
-		expect(nginx?.listeners[0].port).toBe(80);
+		expect(nginx?.listeners.map(listener => listener.address)).toEqual(["0.0.0.0", "::"]);
 	});
 
 	it("补上 ps 提供的 ppid, user 与命令行", async () => {
 		const { run } = fakeRun(responses);
-		const entries = await scanLinux(run, { includeUdp: false });
+		const entries = await scanLinux(run, { includeUdp: false }, cwd, start);
 		const node = entries.find(entry => entry.pid === 41802);
 		expect(node?.ppid).toBe(41799);
 		expect(node?.user).toBe("sky");
 		expect(node?.command).toBe("node vite --host --port 5173");
-		expect(node?.created).toBe("Sat Nov  1 12:33:00 2025");
+		expect(node?.created).toBe("51802");
+		expect(node?.cwd).toBe("/srv/app");
+	});
+
+	it("端点确认期间 PID 的创建标识改变时不给该条目可核验身份", async () => {
+		const { run } = fakeRun(responses);
+		let reads = 0;
+		const entries = await scanLinux(run, { includeUdp: false }, cwd, async pid =>
+			pid === 41802 ? String(++reads) : start(pid)
+		);
+		expect(entries.find(entry => entry.pid === 41802)?.created).toBeNull();
 	});
 
 	it("ss 不可用时回退 netstat", async () => {
@@ -138,9 +140,8 @@ describe("scanLinux", () => {
 				stdout: fixture("linux-netstat.txt"),
 			},
 			{ match: (file: string) => file === "ps", stdout: "" },
-			{ match: (file: string) => file === "readlink", stdout: "" },
 		]);
-		const entries = await scanLinux(run, { includeUdp: false });
+		const entries = await scanLinux(run, { includeUdp: false }, cwd, start);
 		expect(calls.some(call => call.file === "netstat")).toBe(true);
 		expect(entries.some(entry => entry.pid === 901)).toBe(true);
 	});
@@ -152,9 +153,8 @@ describe("scanLinux", () => {
 				stdout: fixture("linux-ss-noroot.txt"),
 			},
 			{ match: (file: string) => file === "ps", stdout: "" },
-			{ match: (file: string) => file === "readlink", stdout: "" },
 		]);
-		const entries = await scanLinux(run, { includeUdp: false });
+		const entries = await scanLinux(run, { includeUdp: false }, cwd, start);
 		const unknown = entries.filter(entry => entry.pid === null);
 		expect(unknown).toHaveLength(2);
 		expect(unknown.every(entry => entry.killable === false)).toBe(true);
@@ -163,7 +163,7 @@ describe("scanLinux", () => {
 
 	it("includeUdp 关闭时不查 UDP", async () => {
 		const { run, calls } = fakeRun(responses);
-		await scanLinux(run, { includeUdp: false });
+		await scanLinux(run, { includeUdp: false }, cwd, start);
 		expect(calls.some(call => call.args[0] === "-ulnpH")).toBe(false);
 	});
 
@@ -177,9 +177,15 @@ describe("scanLinux", () => {
 				match: (file: string) => file === "ps",
 				stdout: " 901     1 root     03-19:03:13 /usr/sbin/sshd -D",
 			},
-			{ match: (file: string) => file === "readlink", throws: "permission denied" },
 		]);
-		const entries = await scanLinux(run, { includeUdp: false });
+		const entries = await scanLinux(
+			run,
+			{ includeUdp: false },
+			async () => {
+				throw new Error("permission denied");
+			},
+			start
+		);
 		const sshd = entries.find(entry => entry.pid === 901);
 		expect(sshd?.cwd).toBeNull();
 		expect(sshd?.command).toBe("/usr/sbin/sshd -D");

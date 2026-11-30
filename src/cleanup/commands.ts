@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 
 import { historySteps, workDataSteps } from "./catalog";
 import { runSteps, skipReason } from "./runner";
+import { PREPARE_COMMAND } from "./types";
 import type { ExtensionState, Step, StepResult, Summary } from "./types";
 
 /**
@@ -45,7 +46,7 @@ async function inKeybindingsEditor(run: () => Thenable<unknown>): Promise<void> 
 		group.tabs.filter(tab => tab.input === undefined).map(tab => keyOf(tab))
 	);
 
-	await vscode.commands.executeCommand("workbench.action.openGlobalKeybindings");
+	await vscode.commands.executeCommand(PREPARE_COMMAND.keybindingsEditor);
 	const opened = groups.activeTabGroup.activeTab;
 	try {
 		await run();
@@ -65,7 +66,7 @@ async function execute(step: Step): Promise<void> {
 	// 语音转写的 Delete All 只对可见的转写视图生效; 这条命令会让视图出现并等它打开。
 	// 语音功能不可用时它不存在, 抛出的"命令不存在"让该条落到跳过。
 	if (step.prepare === "voiceTranscripts") {
-		await vscode.commands.executeCommand("agentsVoice.showTranscripts");
+		await vscode.commands.executeCommand(PREPARE_COMMAND.voiceTranscripts);
 	}
 	await run();
 }

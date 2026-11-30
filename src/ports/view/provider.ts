@@ -5,8 +5,10 @@ import * as vscode from "vscode";
 import { CONFIG_DEFAULTS } from "../../config-defaults.generated";
 import { annotateKillability, summarizeFilter } from "../filter";
 import { collectAncestors } from "../protect";
+import { listenerKey } from "../scan/address";
 import { runCommand } from "../scan/exec";
 import { scanPorts } from "../scan/index";
+import type { KillTarget } from "../kill";
 import type { ProcessEntry } from "../types";
 import {
 	CONTEXT_DETAIL,
@@ -17,25 +19,47 @@ import {
 	type PortItem,
 } from "./item";
 
-/** 勾选目标; `command` 是勾选那一刻的完整命令行, 终止前用它校验 PID 没被复用。 */
-export interface CheckedTarget {
-	pid: number;
-	expectedCommand: string;
-	expectedCreated: string;
-	name: string;
-}
-
 export interface PortsView extends vscode.Disposable {
 	refresh(): void;
 	setSearch(search: string): void;
 	getSearch(): string;
-	getCheckedTargets(): CheckedTarget[];
+	getCheckedTargets(): KillTarget[];
+	canTerminate(): boolean;
+	isCurrentTarget(target: KillTarget): boolean;
 	clearChecked(): void;
 	expandAll(): void;
 	collapseAll(): void;
 }
 
-const CONFIG_SECTION = "editorConsoleToolkit.ports";
+export const CONFIG_SECTION = "editorConsoleToolkit.ports";
+
+export function portsAvailable(): boolean {
+	return vscode.env.uiKind === vscode.UIKind.Desktop && vscode.env.remoteName === undefined;
+}
+
+export function targetFor(entry: ProcessEntry | undefined): KillTarget | undefined {
+	if (!entry?.killable || entry.pid === null || !entry.created) return undefined;
+	return {
+		pid: entry.pid,
+		expectedCommand: entry.command,
+		expectedCreated: entry.created,
+		name: entry.name,
+		listeners: entry.listeners,
+	};
+}
+
+export function matchesTarget(entry: ProcessEntry, target: KillTarget): boolean {
+	return (
+		entry.pid === target.pid &&
+		entry.created === target.expectedCreated &&
+		entry.command === target.expectedCommand
+	);
+}
+
+export function matchesListeners(entry: ProcessEntry, target: KillTarget): boolean {
+	const keys = new Set(entry.listeners.map(listenerKey));
+	return target.listeners.some(listener => keys.has(listenerKey(listener)));
+}
 
 function readConfig() {
 	const config = vscode.workspace.getConfiguration(CONFIG_SECTION);
@@ -70,10 +94,13 @@ export function createPortsView(context: vscode.ExtensionContext): PortsView {
 	let scanError: string | undefined;
 	let search = "";
 	/** pid → 勾选那一刻的命令行与创建标识。 */
-	const checked = new Map<number, CheckedTarget>();
-	let protectedPids: ReadonlySet<number> = new Set<number>();
+	const checked = new Map<number, KillTarget>();
+	let protection = { pids: new Set([process.pid]) as ReadonlySet<number>, complete: false };
 	let timer: ReturnType<typeof setInterval> | undefined;
 	let scanning = false;
+	let queued = false;
+	let disposed = false;
+	let ready = false;
 	/**
 	 * 全部展开/收起没有现成 API: 编辑器按节点 id 记住展开态, 所以换一代 id 让它丢掉旧状态,
 	 * 改用这里给的初始折叠态。同一代内 id 按 PID 保持稳定, 轮询刷新不会打乱用户手动展开的行。
@@ -104,6 +131,11 @@ export function createPortsView(context: vscode.ExtensionContext): PortsView {
 				return createDetailItems(element.entry, home);
 			}
 
+			if (!portsAvailable()) {
+				return [
+					createErrorItem(vscode.l10n.t("Port tools require a local desktop window.")),
+				];
+			}
 			// 搜索行在扫描失败态也保留: 否则过滤态既看不见, 也没法就地清除。
 			if (scanError) {
 				return [
@@ -124,7 +156,14 @@ export function createPortsView(context: vscode.ExtensionContext): PortsView {
 			return [
 				createSearchItem({ search, shown: visible.length, total }),
 				...visible.map((entry, index) => {
-					const item = createProcessItem(entry, {
+					const candidate = ready
+						? entry
+						: {
+								...entry,
+								killable: false,
+								blockedReason: "identity-unavailable" as const,
+							};
+					const item = createProcessItem(candidate, {
 						home,
 						checked: entry.pid !== null && checked.has(entry.pid),
 					});
@@ -142,22 +181,58 @@ export function createPortsView(context: vscode.ExtensionContext): PortsView {
 		manageCheckboxStateManually: true,
 	});
 
-	async function scan(): Promise<void> {
-		// 上一轮还没跑完就跳过这一轮, 否则慢扫描会不断堆叠子进程调用。
-		if (scanning) return;
+	function canTerminate(): boolean {
+		return portsAvailable() && ready && protection.complete && !scanError && !disposed;
+	}
+
+	function isCurrentTarget(target: KillTarget): boolean {
+		if (!canTerminate()) return false;
+		const entry = entries.find(candidate => matchesTarget(candidate, target));
+		return !!entry?.killable && matchesListeners(entry, target);
+	}
+
+	async function scan(explicit = false): Promise<void> {
+		if (disposed || !portsAvailable() || (!explicit && !view.visible)) return;
+		if (scanning) {
+			queued ||= explicit;
+			return;
+		}
 		scanning = true;
 		try {
-			const result = await scanPorts({ includeUdp: readConfig().includeUdp });
-			scanError = result.error;
-			entries = annotateKillability(result.entries, protectedPids, currentUser);
-
-			// 已经消失的进程不该继续留在勾选集合里。
-			const alive = new Set(entries.map(entry => entry.pid));
-			for (const pid of checked.keys()) {
-				if (!alive.has(pid)) checked.delete(pid);
-			}
-
-			changeEmitter.fire();
+			do {
+				queued = false;
+				const includeUdp = readConfig().includeUdp;
+				const [result, currentProtection] = await Promise.all([
+					scanPorts({ includeUdp }),
+					collectAncestors(process.pid, runCommand),
+				]);
+				if (disposed) return;
+				if (includeUdp !== readConfig().includeUdp) continue;
+				scanError = result.error;
+				ready = scanError === undefined;
+				protection = currentProtection;
+				if (ready) {
+					entries = annotateKillability(
+						result.entries,
+						protection.pids,
+						currentUser,
+						protection.complete
+					);
+					const byPid = new Map(entries.map(entry => [entry.pid, entry]));
+					for (const [pid, target] of checked) {
+						const entry = byPid.get(pid);
+						if (
+							!entry ||
+							!matchesTarget(entry, target) ||
+							!matchesListeners(entry, target) ||
+							(protection.complete && !entry.killable)
+						) {
+							checked.delete(pid);
+						}
+					}
+				}
+				changeEmitter.fire();
+			} while (queued);
 		} finally {
 			scanning = false;
 		}
@@ -169,7 +244,7 @@ export function createPortsView(context: vscode.ExtensionContext): PortsView {
 			timer = undefined;
 		}
 		const interval = readConfig().refreshInterval;
-		if (!view.visible || interval <= 0) return;
+		if (!portsAvailable() || !view.visible || interval <= 0) return;
 		timer = setInterval(() => void scan(), interval);
 	}
 
@@ -177,51 +252,55 @@ export function createPortsView(context: vscode.ExtensionContext): PortsView {
 		for (const [item, state] of items) {
 			const entry = item.entry;
 			if (!entry || entry.pid === null) continue;
-			if (state === vscode.TreeItemCheckboxState.Checked) {
-				checked.set(entry.pid, {
-					pid: entry.pid,
-					expectedCommand: entry.command,
-					expectedCreated: entry.created ?? "",
-					name: entry.name,
-				});
-			} else {
+			const target = targetFor(entry);
+			if (
+				state === vscode.TreeItemCheckboxState.Checked &&
+				target &&
+				isCurrentTarget(target)
+			) {
+				checked.set(entry.pid, target);
+			} else if (
+				target &&
+				checked.get(entry.pid)?.expectedCreated === target.expectedCreated
+			) {
 				checked.delete(entry.pid);
 			}
 		}
+		changeEmitter.fire();
 	});
 
 	view.onDidChangeVisibility(({ visible }) => {
 		restartTimer();
-		if (visible) void scan();
+		if (visible) void scan(true);
 	});
 
 	vscode.workspace.onDidChangeConfiguration(
 		event => {
 			if (!event.affectsConfiguration(CONFIG_SECTION)) return;
 			restartTimer();
+			if (event.affectsConfiguration(`${CONFIG_SECTION}.includeUdp`)) {
+				ready = false;
+				if (view.visible) void scan(true);
+			}
 			changeEmitter.fire();
 		},
 		undefined,
 		context.subscriptions
 	);
 
-	// 编辑器自身的祖先链只需在启动时算一次: 这条链在窗口生命周期内不会变。
-	void collectAncestors(process.pid, runCommand)
-		.then(pids => {
-			protectedPids = pids;
-		})
-		.finally(() => void scan());
-
 	restartTimer();
+	if (view.visible) void scan();
 
 	return {
-		refresh: () => void scan(),
+		refresh: () => void scan(true),
 		setSearch: value => {
 			search = value;
 			changeEmitter.fire();
 		},
 		getSearch: () => search,
-		getCheckedTargets: () => [...checked.values()],
+		getCheckedTargets: () => [...checked.values()].filter(isCurrentTarget),
+		canTerminate,
+		isCurrentTarget,
 		clearChecked: () => {
 			checked.clear();
 			changeEmitter.fire();
@@ -237,6 +316,7 @@ export function createPortsView(context: vscode.ExtensionContext): PortsView {
 			changeEmitter.fire();
 		},
 		dispose: () => {
+			disposed = true;
 			if (timer !== undefined) clearInterval(timer);
 			timer = undefined;
 			checked.clear();

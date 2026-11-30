@@ -8,9 +8,18 @@ import {
 	summarizeOutcomes,
 	type KillTarget,
 } from "./kill";
+import { collectAncestors } from "./protect";
 import { runCommand } from "./scan/exec";
+import { scanPorts } from "./scan/index";
 import type { PortItem } from "./view/item";
-import type { CheckedTarget, PortsView } from "./view/provider";
+import {
+	CONFIG_SECTION,
+	matchesListeners,
+	matchesTarget,
+	portsAvailable,
+	targetFor,
+	type PortsView,
+} from "./view/provider";
 
 /**
  * 端口相关命令的注册与交互。
@@ -21,8 +30,6 @@ import type { CheckedTarget, PortsView } from "./view/provider";
  * 搜索用 `createInputBox` 而不是 `showInputBox`: 只有前者能拿到 `onDidChangeValue`, 而边输边
  * 过滤需要它。代价是取消语义要自己实现 —— Esc 时把实时过滤退回打开输入框之前的搜索词。
  */
-
-const CONFIG_SECTION = "editorConsoleToolkit.ports";
 
 /** 输入停顿多久才重算过滤; 过滤是纯内存计算, 防抖只为避免每个字符都重建整棵树。 */
 const SEARCH_DEBOUNCE = 200;
@@ -35,17 +42,23 @@ function killTimeout(): number {
 
 /** 写进配置而不是只改内存态: 这样设置界面看得见, 重载窗口后仍然保持, 标题栏按钮也能据此切换图标。 */
 async function setSystemProcessesHidden(hidden: boolean): Promise<void> {
-	await vscode.workspace
-		.getConfiguration(CONFIG_SECTION)
-		.update("hideSystemProcesses", hidden, vscode.ConfigurationTarget.Global);
+	const config = vscode.workspace.getConfiguration(CONFIG_SECTION);
+	const current = config.inspect<boolean>("hideSystemProcesses");
+	await config.update(
+		"hideSystemProcesses",
+		hidden,
+		current?.workspaceValue === undefined
+			? vscode.ConfigurationTarget.Global
+			: vscode.ConfigurationTarget.Workspace
+	);
 }
 
-function describe(targets: CheckedTarget[]): string {
+function describe(targets: KillTarget[]): string {
 	return targets.map(target => `${target.name} (${target.pid})`).join(", ");
 }
 
 /** 源字符串即 l10n 的 lookup key, 因此不能拼接; 变量一律走 `{0}` 占位。 */
-async function confirm(targets: CheckedTarget[]): Promise<boolean> {
+async function confirm(targets: KillTarget[]): Promise<boolean> {
 	const question =
 		targets.length === 1
 			? vscode.l10n.t("Terminate {0}?", describe(targets))
@@ -63,26 +76,55 @@ async function confirm(targets: CheckedTarget[]): Promise<boolean> {
 	return answer !== undefined;
 }
 
-async function runKill(targets: CheckedTarget[], view: PortsView): Promise<void> {
+async function runKill(targets: KillTarget[], view: PortsView): Promise<void> {
+	if (!portsAvailable()) {
+		void vscode.window.showWarningMessage(
+			vscode.l10n.t("Port tools require a local desktop window.")
+		);
+		return;
+	}
+	if (!view.canTerminate()) {
+		void vscode.window.showWarningMessage(
+			vscode.l10n.t("Refresh the port list before terminating a process.")
+		);
+		return;
+	}
 	if (targets.length === 0) {
 		void vscode.window.showInformationMessage(vscode.l10n.t("No process is checked."));
 		return;
 	}
 	if (!(await confirm(targets))) return;
 
-	const killTargets: KillTarget[] = targets.map(target => ({
-		pid: target.pid,
-		expectedCommand: target.expectedCommand,
-		expectedCreated: target.expectedCreated,
-		name: target.name,
-	}));
-
-	const reports = await killProcesses(killTargets, {
+	const reports = await killProcesses(targets, {
 		run: runCommand,
 		sendSignal: realSendSignal,
 		wait: realWait,
 		platform: process.platform,
 		killTimeout: killTimeout(),
+		canSignal: async (target, stage) => {
+			if (!view.canTerminate() || (stage === "terminate" && !view.isCurrentTarget(target)))
+				return false;
+			if (stage === "terminate") {
+				const result = await scanPorts({
+					includeUdp: target.listeners.some(listener => listener.protocol === "UDP"),
+				});
+				if (
+					result.error ||
+					!result.entries.some(
+						entry => matchesTarget(entry, target) && matchesListeners(entry, target)
+					)
+				) {
+					return false;
+				}
+			}
+			const protection = await collectAncestors(process.pid, runCommand);
+			return (
+				view.canTerminate() &&
+				protection.complete &&
+				!protection.pids.has(target.pid) &&
+				(stage === "force" || view.isCurrentTarget(target))
+			);
+		},
 	});
 
 	const summary = summarizeOutcomes(reports);
@@ -130,24 +172,14 @@ export function registerPortCommands(context: vscode.ExtensionContext, view: Por
 		),
 
 		vscode.commands.registerCommand("editorConsoleToolkit.ports.killOne", (item?: PortItem) => {
-			const entry = item?.entry;
-			if (!entry || entry.pid === null || !entry.killable) {
+			const target = targetFor(item?.entry);
+			if (!target || !view.isCurrentTarget(target)) {
 				void vscode.window.showWarningMessage(
 					vscode.l10n.t("This process cannot be terminated.")
 				);
 				return undefined;
 			}
-			return runKill(
-				[
-					{
-						pid: entry.pid,
-						expectedCommand: entry.command,
-						expectedCreated: entry.created ?? "",
-						name: entry.name,
-					},
-				],
-				view
-			);
+			return runKill([target], view);
 		}),
 
 		vscode.commands.registerCommand("editorConsoleToolkit.ports.toggleSystemProcesses", () => {

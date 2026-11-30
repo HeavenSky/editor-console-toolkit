@@ -63,8 +63,11 @@ describe("各语言的日志模板", () => {
 		expect(body("java")).toBe('System.out.println("[D] user: " + String.valueOf(user));');
 	});
 
-	it("csharp 用复合格式串", () => {
-		expect(body("csharp")).toBe('System.Console.WriteLine("[D] user: {0}", user);');
+	it("csharp 将普通值、数组与 null 都交给单个 object 参数", () => {
+		expect(body("csharp")).toBe('System.Console.WriteLine("[D] user: {0}", (object)(user));');
+		for (const expression of ['new string[] {"x"}', "new string[0]", "null"]) {
+			expect(body("csharp", "args", expression)).toContain(`, (object)(${expression}));`);
+		}
 	});
 
 	it("rust 用 Debug 格式化", () => {

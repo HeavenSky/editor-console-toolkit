@@ -63,22 +63,18 @@ function reportExtras(outcome: Outcome): void {
 }
 
 async function reportPermissionDenied(outcome: Outcome): Promise<void> {
-	const command = outcome.command ?? "";
+	if (!outcome.command) return;
 	const message =
-		outcome.stagedPath === undefined
+		process.platform === "win32"
 			? vscode.l10n.t(
-					"No write access to the editor installation. Run this in a terminal with administrator rights, then fully quit and reopen the editor: {0}",
-					command
+					"The editor installation requires administrator access. Copy the command into an elevated PowerShell window. Exiting and reopening the editor applies the change after the command succeeds."
 				)
 			: vscode.l10n.t(
-					"No write access to the editor installation. The new product.json has been staged at {0}. Run this in a terminal with administrator rights, then fully quit and reopen the editor: {1}",
-					outcome.stagedPath,
-					command
+					"The editor installation requires administrator access. Copy the command into a POSIX shell such as Bash or Zsh. Exiting and reopening the editor applies the change after the command succeeds."
 				);
-
 	const copy = vscode.l10n.t("Copy command");
 	const answer = await vscode.window.showErrorMessage(message, copy);
-	if (answer === copy) await vscode.env.clipboard.writeText(command);
+	if (answer === copy) await vscode.env.clipboard.writeText(outcome.command);
 }
 
 async function report(outcome: Outcome): Promise<void> {

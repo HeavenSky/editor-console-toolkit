@@ -20,11 +20,20 @@ export type DelimiterKind = "paren" | "bracket" | "brace-block" | "brace-literal
 
 export type OpenDelimiter = { kind: DelimiterKind; line: number; column: number };
 
+export type DelimiterStack = OpenDelimiter & {
+	parent: DelimiterStack | null;
+	block: DelimiterStack | null;
+	firstInsideBlock: DelimiterStack | null;
+};
+
+type OpaqueRegion = { end: number; kind: "comment" | "string" };
+
 export type LexState = {
-	stack: readonly OpenDelimiter[];
+	stack: DelimiterStack | null;
 	/** 未闭合的字符串定界符, 否则 null. */
 	openQuote: string | null;
 	inBlockComment: boolean;
+	opaque: OpaqueRegion | null;
 };
 
 export type LexConfig = {
@@ -34,6 +43,8 @@ export type LexConfig = {
 	blockComment?: { open: string; close: string };
 	/** 语言有正则字面量时开启: `/.../` 与除法区分开, 否则正则里的引号会污染后续整个文档. */
 	regexLiterals?: boolean;
+	luaLongBrackets?: boolean;
+	phpHashComments?: boolean;
 };
 
 type DelimiterSpan = {
@@ -46,7 +57,12 @@ type DelimiterSpan = {
 /** 与行状态共用生命周期, 不为每个光标重复扫描全文. */
 const scanDetails = new WeakMap<
 	readonly LexState[],
-	{ spans: DelimiterSpan[]; regexEntries: boolean[] }
+	{
+		spans: DelimiterSpan[];
+		regexEntries: boolean[];
+		opaqueRegions: Map<number, OpaqueRegion>;
+		singleExpression: boolean;
+	}
 >();
 
 /** 行尾出现这些符号时, 紧随的 `{` 是块: 头部的收尾括号, 箭头函数体, do 块. */
@@ -183,6 +199,7 @@ function skipRegex(text: string, start: number): number {
 	let inClass = false;
 	while (i < text.length) {
 		const ch = text[i];
+		if (ch === "\n" || ch === "\r") return i;
 		if (ch === "\\") {
 			i += 2;
 			continue;
@@ -199,6 +216,124 @@ function skipRegex(text: string, start: number): number {
 		i++;
 	}
 	return text.length;
+}
+
+function skipQuoted(text: string, start: number, quote: string): number {
+	for (let index = start + 1; index < text.length; index++) {
+		if (text[index] === "\\") index++;
+		else if (text[index] === quote) return index + 1;
+	}
+	return text.length;
+}
+
+const JSX_OPEN = /^<(?:>|[A-Za-z][\w.:-]*(?=[\s/>]|$))/;
+
+function skipJsExpression(text: string, start: number, jsx: boolean, depth: number): number {
+	if (depth > 128) return text.length;
+	const token = { regexAllowed: true };
+	let braces = 1;
+	for (let index = start; index < text.length;) {
+		const ch = text[index];
+		if (ch === "}" && --braces === 0) return index + 1;
+		if (ch === "{") braces++;
+		if (ch === "`") {
+			index = skipTemplate(text, index, jsx, depth + 1);
+		} else if (ch === "'" || ch === '"') {
+			index = skipQuoted(text, index, ch);
+		} else if (text.startsWith("//", index)) {
+			const newline = text.indexOf("\n", index + 2);
+			if (newline < 0) return text.length;
+			index = newline + 1;
+			continue;
+		} else if (text.startsWith("/*", index)) {
+			const end = text.indexOf("*/", index + 2);
+			if (end < 0) return text.length;
+			index = end + 2;
+			continue;
+		} else if (ch === "/" && token.regexAllowed) {
+			index = skipRegex(text, index);
+		} else if (ch === "<" && jsx && token.regexAllowed && JSX_OPEN.test(text.slice(index))) {
+			index = skipJsx(text, index, depth + 1);
+		} else {
+			index = advanceToken(text, index, token);
+			continue;
+		}
+		token.regexAllowed = false;
+	}
+	return text.length;
+}
+
+function skipTemplate(text: string, start: number, jsx: boolean, depth: number): number {
+	for (let index = start + 1; index < text.length; index++) {
+		if (text[index] === "\\") index++;
+		else if (text[index] === "`") return index + 1;
+		else if (text[index] === "$" && text[index + 1] === "{") {
+			index = skipJsExpression(text, index + 2, jsx, depth) - 1;
+		}
+	}
+	return text.length;
+}
+
+function skipJsx(text: string, start: number, depth: number): number {
+	let elements = 0;
+	let inTag = false;
+	let closing = false;
+	for (let index = start; index < text.length; index++) {
+		const ch = text[index];
+		if (ch === "{") {
+			index = skipJsExpression(text, index + 1, true, depth) - 1;
+		} else if (inTag && (ch === '"' || ch === "'")) {
+			const end = text.indexOf(ch, index + 1);
+			if (end < 0) return text.length;
+			index = end;
+		} else if (inTag && ch === ">") {
+			inTag = false;
+			if (closing || text[index - 1] === "/") elements--;
+			if (elements === 0) return index + 1;
+		} else if (!inTag && ch === "<") {
+			inTag = true;
+			closing = text[index + 1] === "/";
+			if (!closing) elements++;
+		}
+	}
+	return text.length;
+}
+
+function lineCommentAt(text: string, index: number, config: LexConfig): boolean {
+	return (
+		text.startsWith(config.lineComment, index) ||
+		(config.phpHashComments === true && text[index] === "#" && text[index + 1] !== "[")
+	);
+}
+
+function openOpaque(
+	snapshot: DocumentSnapshot,
+	lineText: string,
+	column: number,
+	offset: number,
+	config: LexConfig,
+	token: TokenState,
+	jsx: boolean
+): OpaqueRegion | null {
+	const ch = lineText[column];
+	if (config.regexLiterals === true && ch === "`") {
+		return { end: skipTemplate(snapshot.text, offset, jsx, 0), kind: "string" };
+	}
+	if (jsx && ch === "<" && token.regexAllowed && JSX_OPEN.test(lineText.slice(column))) {
+		return { end: skipJsx(snapshot.text, offset, 0), kind: "string" };
+	}
+	if (config.luaLongBrackets && (ch === "[" || lineText.startsWith("--[", column))) {
+		const open = /^(--)?\[(=*)\[/.exec(lineText.slice(column));
+		if (open) {
+			const close = "]" + open[2] + "]";
+			const end = snapshot.text.indexOf(close, offset + open[0].length);
+			return {
+				end: end < 0 ? snapshot.text.length : end + close.length,
+				kind: open[1] ? "comment" : "string",
+			};
+		}
+	}
+	return null;
 }
 
 /** 按长度降序匹配, 保证 `=>` 不被 `=` 抢走, `'''` 不被 `'` 抢走. */
@@ -347,8 +482,10 @@ export function isContinuation(codeOfLine: string, nextLineCode?: string): boole
 
 /** 去掉行注释之后的代码部分; 只用于启发式判定, 不参与状态推进. */
 export function stripLineComment(text: string, config: LexConfig): string {
-	const index = text.indexOf(config.lineComment);
-	return index === -1 ? text : text.slice(0, index);
+	const regular = text.indexOf(config.lineComment);
+	const hash = config.phpHashComments ? text.search(/#(?!\[)/) : -1;
+	const first = regular < 0 ? hash : hash < 0 ? regular : Math.min(regular, hash);
+	return first < 0 ? text : text.slice(0, first);
 }
 
 /**
@@ -383,13 +520,21 @@ export function codeBeforeDelimiter(
  */
 export function scanDocument(snapshot: DocumentSnapshot, config: LexConfig): LexState[] {
 	const delimiters = longestFirst(config.stringDelimiters);
-	const states: LexState[] = [{ stack: [], openQuote: null, inBlockComment: false }];
-	const stack: OpenDelimiter[] = [];
+	const jsx =
+		config.regexLiterals === true &&
+		/^(?:javascript|javascriptreact|typescriptreact)$/.test(snapshot.languageId);
+	const states: LexState[] = [
+		{ stack: null, openQuote: null, inBlockComment: false, opaque: null },
+	];
+	let stack: DelimiterStack | null = null;
 	const spans: DelimiterSpan[] = [];
 	const spanStack: DelimiterSpan[] = [];
 	const regexEntries = [true];
+	const opaqueRegions = new Map<number, OpaqueRegion>();
+	let opaque: OpaqueRegion | null = null;
 	let openQuote: string | null = null;
 	let inBlockComment = false;
+	let singleExpression = true;
 	const token: TokenState = { regexAllowed: true };
 
 	for (let line = 0; line < snapshot.lineCount; line++) {
@@ -398,6 +543,11 @@ export function scanDocument(snapshot: DocumentSnapshot, config: LexConfig): Lex
 		let i = 0;
 
 		while (i < text.length) {
+			if (opaque !== null) {
+				i = Math.min(text.length, opaque.end - lineInfo.start);
+				if (opaque.end <= lineInfo.end) opaque = null;
+				continue;
+			}
 			if (inBlockComment) {
 				const close = config.blockComment!.close;
 				if (text.startsWith(close, i)) {
@@ -424,13 +574,20 @@ export function scanDocument(snapshot: DocumentSnapshot, config: LexConfig): Lex
 				continue;
 			}
 
-			// 块注释开符必须先试: Lua 的行注释 `--` 是块注释 `--[[` 的前缀, 顺序反了就永远进不了块注释.
+			const offset = lineInfo.start + i;
+			opaque = openOpaque(snapshot, text, i, offset, config, token, jsx);
+			if (opaque !== null) {
+				opaqueRegions.set(offset, opaque);
+				if (opaque.kind === "string") token.regexAllowed = false;
+				continue;
+			}
+
 			if (config.blockComment !== undefined && text.startsWith(config.blockComment.open, i)) {
 				inBlockComment = true;
 				i += config.blockComment.open.length;
 				continue;
 			}
-			if (text.startsWith(config.lineComment, i)) {
+			if (lineCommentAt(text, i, config)) {
 				break;
 			}
 
@@ -458,7 +615,21 @@ export function scanDocument(snapshot: DocumentSnapshot, config: LexConfig): Lex
 				} else {
 					kind = ch === "(" ? "paren" : "bracket";
 				}
-				stack.push({ kind, line, column: i });
+				const node: DelimiterStack = {
+					kind,
+					line,
+					column: i,
+					parent: stack,
+					block: stack?.block ?? null,
+					firstInsideBlock: stack?.firstInsideBlock ?? null,
+				};
+				if (kind === "brace-block") {
+					node.block = node;
+					node.firstInsideBlock = null;
+				} else {
+					node.firstInsideBlock ??= node;
+				}
+				stack = node;
 				const span: DelimiterSpan = {
 					start: lineInfo.start + i,
 					end: null,
@@ -468,9 +639,8 @@ export function scanDocument(snapshot: DocumentSnapshot, config: LexConfig): Lex
 				spans.push(span);
 				spanStack.push(span);
 			} else if (ch === ")" || ch === "]" || ch === "}") {
-				// 多余的闭符直接忽略, 不让栈变成负深度.
-				if (stack.length > 0) {
-					stack.pop();
+				if (stack !== null) {
+					stack = stack.parent;
 					const span = spanStack.pop()!;
 					if (
 						(ch === ")" && span.kind === "paren") ||
@@ -478,18 +648,37 @@ export function scanDocument(snapshot: DocumentSnapshot, config: LexConfig): Lex
 						(ch === "}" && span.kind.startsWith("brace"))
 					) {
 						span.end = lineInfo.start + i + 1;
+					} else {
+						singleExpression = false;
 					}
-				}
+				} else singleExpression = false;
+			} else if (ch === ";" && stack === null) {
+				singleExpression = false;
 			}
 			i = advanceToken(text, i, token);
 		}
 
-		states.push({ stack: [...stack], openQuote, inBlockComment });
+		if (opaque !== null && opaque.end <= lineInfo.end) opaque = null;
+		states.push({ stack, openQuote, inBlockComment, opaque });
 		regexEntries.push(token.regexAllowed);
 	}
 
-	scanDetails.set(states, { spans, regexEntries });
+	scanDetails.set(states, {
+		spans,
+		regexEntries,
+		opaqueRegions,
+		singleExpression:
+			singleExpression &&
+			stack === null &&
+			openQuote === null &&
+			!inBlockComment &&
+			opaque === null,
+	});
 	return states;
+}
+
+export function hasStandaloneExpression(snapshot: DocumentSnapshot, config: LexConfig): boolean {
+	return scanDetails.get(scanDocument(snapshot, config))!.singleExpression;
 }
 
 /**
@@ -502,7 +691,8 @@ export function scanDocument(snapshot: DocumentSnapshot, config: LexConfig): Lex
  */
 export function delimiterSpan(
 	states: readonly LexState[],
-	offset: number
+	offset: number,
+	kind?: DelimiterKind
 ): { start: number; end: number; kind: DelimiterKind } | null {
 	const spans = scanDetails.get(states)?.spans ?? [];
 	// 开符按 offset 升序记录; 找到最近的开符后, 沿父区间回溯到仍包住目标的最内层配对.
@@ -515,7 +705,11 @@ export function delimiterSpan(
 	}
 	let span: DelimiterSpan | null = spans[low - 1] ?? null;
 	while (span !== null) {
-		if (span.end !== null && offset < span.end - 1) {
+		if (
+			(kind === undefined || kind === span.kind) &&
+			span.end !== null &&
+			offset < span.end - 1
+		) {
 			return { start: span.start, end: span.end, kind: span.kind };
 		}
 		span = span.parent;
@@ -533,18 +727,25 @@ export function classifyAt(
 	const index = snapshot.lineOf(offset);
 	const line = snapshot.lineAt(index);
 	const column = Math.max(0, Math.min(offset - line.start, line.text.length));
-	const entry = states[index] ?? { stack: [], openQuote: null, inBlockComment: false };
+	const entry = states[index];
+	const details = scanDetails.get(states);
 
 	const delimiters = longestFirst(config.stringDelimiters);
 	const text = line.text;
 	let openQuote = entry.openQuote;
 	let inBlockComment = entry.inBlockComment;
-	const token: TokenState = {
-		regexAllowed: scanDetails.get(states)?.regexEntries[index] ?? true,
-	};
-	let i = 0;
+	const token: TokenState = { regexAllowed: details?.regexEntries[index] ?? true };
+	let i = entry.opaque === null ? 0 : entry.opaque.end - line.start;
+	if (entry.opaque !== null && column < i) return entry.opaque.kind;
 
 	while (i < column) {
+		const region = details?.opaqueRegions.get(line.start + i);
+		if (region !== undefined) {
+			i = region.end - line.start;
+			if (column < i) return region.kind;
+			if (region.kind === "string") token.regexAllowed = false;
+			continue;
+		}
 		if (inBlockComment) {
 			const close = config.blockComment!.close;
 			if (text.startsWith(close, i)) {
@@ -574,7 +775,7 @@ export function classifyAt(
 			i += config.blockComment.open.length;
 			continue;
 		}
-		if (text.startsWith(config.lineComment, i)) {
+		if (lineCommentAt(text, i, config)) {
 			return "comment";
 		}
 		const ch = text[i];

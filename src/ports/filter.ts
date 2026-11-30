@@ -130,14 +130,16 @@ export function sortEntries(entries: ProcessEntry[]): ProcessEntry[] {
 export function annotateKillability(
 	entries: ProcessEntry[],
 	protectedPids: ReadonlySet<number>,
-	currentUser: string
+	currentUser: string,
+	protectionComplete = true
 ): ProcessEntry[] {
 	return entries.map(entry => {
 		let blockedReason: BlockedReason | undefined;
 
 		if (entry.pid === null) blockedReason = "unknown-pid";
 		else if (protectedPids.has(entry.pid)) blockedReason = "protected-ancestor";
-		else if (entry.created === null) blockedReason = "identity-unavailable";
+		else if (!protectionComplete || !entry.created || !entry.command)
+			blockedReason = "identity-unavailable";
 		else if (currentUser !== "" && entry.user !== "" && entry.user !== currentUser) {
 			blockedReason = "other-user";
 		}

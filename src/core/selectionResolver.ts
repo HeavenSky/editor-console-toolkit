@@ -1,12 +1,6 @@
 import { unsupported } from "./types";
 import type { DocumentSnapshot, ExpressionTarget, SelectionLike, Unsupported } from "./types";
 
-const BASE_WORD = /[A-Za-z0-9_]/;
-
-function isWordChar(ch: string, extra: string): boolean {
-	return BASE_WORD.test(ch) || extra.includes(ch);
-}
-
 function toTarget(snapshot: DocumentSnapshot, start: number, end: number): ExpressionTarget {
 	const expression = snapshot.text.slice(start, end);
 	return {
@@ -28,7 +22,8 @@ function toTarget(snapshot: DocumentSnapshot, start: number, end: number): Expre
 export function resolveSelection(
 	snapshot: DocumentSnapshot,
 	selection: SelectionLike,
-	identifierExtra: string
+	identifierExtra: string,
+	optionalMember = false
 ): ExpressionTarget | Unsupported {
 	const from = Math.min(selection.anchor, selection.active);
 	const to = Math.max(selection.anchor, selection.active);
@@ -49,29 +44,31 @@ export function resolveSelection(
 	}
 
 	const line = snapshot.lineAt(snapshot.lineOf(from));
-	let start = from;
-	let end = from;
-	while (start > line.start && isWordChar(snapshot.text[start - 1], identifierExtra)) {
-		start--;
+	const extra = identifierExtra.replace(/[\]\\^-]/g, "\\$&");
+	const words = [
+		...line.text.matchAll(new RegExp(`[\\p{ID_Continue}\\u200c\\u200d${extra}]+`, "gu")),
+	];
+	const column = from - line.start;
+	let index = words.findIndex(
+		word => word.index <= column && column <= word.index + word[0].length
+	);
+	if (index === -1) return unsupported("empty-target");
+
+	let start = words[index].index;
+	const end = start + words[index][0].length;
+	while (index > 0) {
+		const previous = words[index - 1];
+		const between = line.text.slice(previous.index + previous[0].length, start).trim();
+		if (between !== "." && !(optionalMember && between === "?.")) break;
+		index--;
+		start = previous.index;
 	}
-	while (end < line.end && isWordChar(snapshot.text[end], identifierExtra)) {
-		end++;
-	}
-	if (start === end) {
+
+	if (
+		/(?:\.#|\.|->|::|@|\\u\{?)$/.test(line.text.slice(0, start).trimEnd()) ||
+		(snapshot.languageId === "lua" && line.text.slice(0, start).trimEnd().endsWith(":"))
+	) {
 		return unsupported("empty-target");
 	}
-
-	// 向左吸收 `.ident` 链, 例如把 `name` 扩展成 `user.profile.name`.
-	while (start - 1 > line.start && snapshot.text[start - 1] === ".") {
-		let probe = start - 1;
-		while (probe > line.start && isWordChar(snapshot.text[probe - 1], identifierExtra)) {
-			probe--;
-		}
-		if (probe === start - 1) {
-			break;
-		}
-		start = probe;
-	}
-
-	return toTarget(snapshot, start, end);
+	return toTarget(snapshot, line.start + start, line.start + end);
 }

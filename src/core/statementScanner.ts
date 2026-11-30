@@ -7,7 +7,7 @@ import {
 	scanDocument,
 	stripLineComment,
 } from "./lexer";
-import type { LexConfig, LexState, OpenDelimiter } from "./lexer";
+import type { LexConfig, LexState } from "./lexer";
 import { unsupported } from "./types";
 import type { DocumentSnapshot, ExpressionTarget, InsertionAnchor, Unsupported } from "./types";
 
@@ -22,6 +22,8 @@ export type ScanConfig = {
 	blockComment?: { open: string; close: string };
 	/** 语言有正则字面量时开启: 词法层把 `/.../` 与除法区分开. */
 	regexLiterals?: boolean;
+	luaLongBrackets?: boolean;
+	phpHashComments?: boolean;
 	/**
 	 * 语法上不能容纳语句的块的开启关键字, 例如 `switch` 的 case block 与 `class` 的 body.
 	 *
@@ -45,6 +47,8 @@ export const toLexConfig = (config: ScanConfig): LexConfig => ({
 	stringDelimiters: config.stringDelimiters,
 	blockComment: config.blockComment,
 	regexLiterals: config.regexLiterals,
+	luaLongBrackets: config.luaLongBrackets,
+	phpHashComments: config.phpHashComments,
 });
 
 /**
@@ -132,21 +136,6 @@ export function classifyOffset(
 }
 
 /**
- * 目标行入口栈里**不需要**闭合的项数.
- *
- * 只需闭合到最近的块边界: 包含目标的那个块不必闭合(日志正是要落在块内), 而块内侧的每个
- * 括号, 方括号与对象字面量都必须闭合, 否则日志会插到它们中间.
- */
-function keptDepth(stack: readonly OpenDelimiter[]): number {
-	for (let i = stack.length - 1; i >= 0; i--) {
-		if (stack[i].kind === "brace-block") {
-			return i + 1;
-		}
-	}
-	return 0;
-}
-
-/**
  * 块头里是否出现了"不能容纳语句"的关键字.
  *
  * 只在该行已被判为块开始时才查 —— 因此 `const type = { … }` 这类字面量不会被 `type` 误命中.
@@ -203,15 +192,50 @@ function opensStyleBlock(code: string, config: ScanConfig): boolean {
  * 只有空块才回退到"块头缩进 + 一级", 因为那时没有可抄的对象. 把闭合符那一行当成空块:
  * 抄它的缩进会得到与块头相同的缩进, 在 Python 下就是 IndentationError.
  */
-function blockIndent(snapshot: DocumentSnapshot, anchorLine: number, blockLine: number): string {
-	if (anchorLine + 1 < snapshot.lineCount) {
-		const next = snapshot.lineAt(anchorLine + 1);
+function blockIndent(
+	snapshot: DocumentSnapshot,
+	anchorLine: number,
+	blockLine: number,
+	lexConfig: LexConfig,
+	style: ScanConfig["blockStyle"]
+): string {
+	const headerIndent = leadingWhitespace(snapshot.lineAt(blockLine).text);
+	for (let index = anchorLine + 1; index < snapshot.lineCount; index++) {
+		const next = snapshot.lineAt(index);
 		const trimmed = next.text.trim();
+		if (style === "colon-indent" && stripLineComment(trimmed, lexConfig).trim() === "")
+			continue;
 		if (trimmed !== "" && !/^[)\]}]/.test(trimmed) && trimmed !== "end") {
-			return leadingWhitespace(next.text);
+			const indent = leadingWhitespace(next.text);
+			if (style !== "colon-indent" || indent.length > headerIndent.length) return indent;
 		}
+		break;
 	}
-	return leadingWhitespace(snapshot.lineAt(blockLine).text) + snapshot.indentUnit;
+	return headerIndent + snapshot.indentUnit;
+}
+
+function nearbyCodeLine(
+	snapshot: DocumentSnapshot,
+	states: LexState[],
+	config: LexConfig,
+	from: number,
+	direction: -1 | 1
+): number | null {
+	for (
+		let index = from + direction;
+		index >= 0 && index < snapshot.lineCount;
+		index += direction
+	) {
+		const line = snapshot.lineAt(index);
+		const first = leadingWhitespace(line.text).length;
+		if (
+			line.text.trim() !== "" &&
+			classifyAt(snapshot, line.start + first + 1, states, config) !== "comment" &&
+			stripLineComment(line.text, config).trim() !== ""
+		)
+			return index;
+	}
+	return null;
 }
 
 /**
@@ -246,9 +270,9 @@ export function locateAnchor(
 	}
 
 	const entryStack = states[target.sourceLine].stack;
-	const kept = keptDepth(entryStack);
+	const targetBlock = delimiterSpan(states, target.sourceRange.start, "brace-block");
 	/** 语句首行: 最外层还需要闭合的定界符所在行, 目标行自己开语句时两者相同. */
-	const statementStartLine = entryStack[kept]?.line ?? target.sourceLine;
+	const statementStartLine = entryStack?.firstInsideBlock?.line ?? target.sourceLine;
 	/**
 	 * 语句首行的缩进.
 	 *
@@ -263,27 +287,16 @@ export function locateAnchor(
 		const line = snapshot.lineAt(index);
 		const exit: LexState = states[index + 1];
 
-		// 弹出了目标所在的块: 要么目标所在块在本行内闭合(开闭都压在一行或块尾行带收尾语句,
-		// 例如 `function f() { return value; }`), 要么文件语法残缺. 前者在行尾插入会让日志
-		// 落到块外, 目标不在作用域内; 后者继续扫也不会更好. 只有确认目标块仍在本行之后才
-		// 就地收尾 —— 那意味着块根本没有包住目标, 属于残缺文件的兜底.
-		if (exit.stack.length < kept) {
-			const span = delimiterSpan(states, target.sourceRange.start);
-			if (span !== null && span.kind === "brace-block" && span.end <= line.end) {
-				return unsupported("unbalanced-syntax");
-			}
-			return {
-				kind: "anchor",
-				line: index,
-				offset: line.end,
-				indent: statementIndent,
-				placement: "after-line",
-			};
-		}
+		if (targetBlock !== null && targetBlock.end <= line.end)
+			return unsupported("unbalanced-syntax");
 
 		// 最内层块之上还有没闭合的括号或字面量时不能收尾.
-		const aboveInnermostBlock = exit.stack.slice(keptDepth(exit.stack));
-		if (aboveInnermostBlock.length > 0 || exit.openQuote !== null || exit.inBlockComment) {
+		if (
+			exit.stack?.firstInsideBlock ||
+			exit.openQuote !== null ||
+			exit.inBlockComment ||
+			exit.opaque
+		) {
 			continue;
 		}
 
@@ -318,10 +331,10 @@ export function locateAnchor(
 			placement: "after-line",
 		});
 
-		const innermost = exit.stack[exit.stack.length - 1];
+		const innermost = exit.stack;
 		// 块是在目标行或其后新开的 —— 那才说明目标行开启了一个块, 日志要落进去.
 		const opensBraceBlock =
-			innermost !== undefined &&
+			innermost !== null &&
 			innermost.kind === "brace-block" &&
 			innermost.line >= target.sourceLine;
 
@@ -336,14 +349,16 @@ export function locateAnchor(
 			);
 			return isRestrictedBlock(header.code, config.restrictedBlockKeywords)
 				? beforeLine(header.line)
-				: afterLine(blockIndent(snapshot, index, innermost.line));
+				: afterLine(
+						blockIndent(snapshot, index, innermost.line, lexConfig, config.blockStyle)
+					);
 		}
 
 		// 缩进型与关键字型语言的块头就是收尾这一行本身.
 		if (opensStyleBlockHere) {
 			return isRestrictedBlock(code, config.restrictedBlockKeywords)
 				? beforeLine(index)
-				: afterLine(blockIndent(snapshot, index, index));
+				: afterLine(blockIndent(snapshot, index, index, lexConfig, config.blockStyle));
 		}
 
 		// 到这里只能是"日志插在语句收尾行之后". 几种形态会写出坏代码, 拒绝并报找不到安全位置:
@@ -355,24 +370,48 @@ export function locateAnchor(
 		for (let probe = statementStartLine; probe <= index; probe++) {
 			statementCode += ` ${stripLineComment(snapshot.lineAt(probe).text, lexConfig)}`;
 		}
-		if (isBracelessControlHeader(statementCode)) {
-			return unsupported("unbalanced-syntax");
-		}
-		const span = delimiterSpan(states, target.sourceRange.start);
-		if (span !== null && span.end <= line.end) {
-			if (span.kind === "brace-block") return unsupported("unbalanced-syntax");
-			if (span.kind === "paren" || span.kind === "bracket") {
-				let probe = span.end;
-				while (probe < snapshot.text.length && /\s/.test(snapshot.text[probe])) probe++;
-				if (snapshot.text[probe] === "{") {
-					const block = delimiterSpan(states, probe);
-					if (block !== null && block.kind === "brace-block" && block.end <= line.end) {
-						return unsupported("unbalanced-syntax");
-					}
-				}
+		const startOffset = snapshot.lineAt(statementStartLine).start;
+		const source = snapshot.text.slice(startOffset, line.end);
+		for (const arrow of source.matchAll(/=>/g)) {
+			if (classifyAt(snapshot, startOffset + arrow.index, states, lexConfig) === "code") {
+				return unsupported("unbalanced-syntax");
 			}
 		}
 
+		if (config.blockStyle !== "colon-indent" && config.blockStyle !== "keyword") {
+			const previous = nearbyCodeLine(snapshot, states, lexConfig, statementStartLine, -1);
+			if (previous !== null) {
+				const head = states[previous].stack?.firstInsideBlock?.line ?? previous;
+				const prior = snapshot.text.slice(
+					snapshot.lineAt(head).start,
+					snapshot.lineAt(previous).end
+				);
+				if (isBracelessControlHeader(prior)) return unsupported("unbalanced-syntax");
+			}
+			if (isBracelessControlHeader(statementCode)) return unsupported("unbalanced-syntax");
+			const next = nearbyCodeLine(snapshot, states, lexConfig, index, 1);
+			if (next !== null && /^\s*(?:else|catch|finally)\b/.test(snapshot.lineAt(next).text)) {
+				return unsupported("unbalanced-syntax");
+			}
+		}
+
+		const span = delimiterSpan(states, target.sourceRange.start, "paren");
+		if (span !== null && span.end <= line.end) {
+			const tail = snapshot.text.slice(span.end, line.end);
+			const brace = /^\s*(?::[^{};=>]+)?\{/.exec(tail);
+			if (brace !== null) {
+				const block = delimiterSpan(states, span.end + brace[0].length - 1, "brace-block");
+				if (block !== null && block.end <= line.end)
+					return unsupported("unbalanced-syntax");
+			}
+		}
+
+		if (/^\s*(?:return|throw|break|continue)\b/.test(statementCode)) {
+			if (/^(?:return|throw|break|continue)\b/.test(target.expression)) {
+				return unsupported("unbalanced-syntax");
+			}
+			return beforeLine(statementStartLine);
+		}
 		return afterLine(statementIndent);
 	}
 

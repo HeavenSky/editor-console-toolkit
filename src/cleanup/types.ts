@@ -8,6 +8,11 @@
 /** 执行前必须先打开的界面: 对应命令的处理函数只对当前活动的那个界面生效。 */
 export type Prepare = "keybindingsEditor" | "voiceTranscripts";
 
+export const PREPARE_COMMAND = {
+	keybindingsEditor: "workbench.action.openGlobalKeybindings",
+	voiceTranscripts: "agentsVoice.showTranscripts",
+} satisfies Record<Prepare, string>;
+
 export interface Step {
 	/** 被调用的命令 ID。 */
 	id: string;

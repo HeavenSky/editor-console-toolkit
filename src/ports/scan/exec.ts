@@ -5,10 +5,7 @@ import type { RunCommand } from "../types";
 /**
  * 全插件唯一的子进程出口。
  *
- * 两个刻意的行为:
- * - 用 `execFile` 传 argv 数组, 不经 shell, 所以拼进参数的 PID 不可能被当成命令执行;
- * - **退出码非 0 不算失败**。`lsof` 在"没有匹配项"时就返回 1, 按退出码判定会把空结果
- *   误当成错误。只有"什么都没输出, 却往 stderr 写了东西"才是真失败。
+ * 传 argv 数组, 并保留正常退出码; 超时、信号中止和超出缓冲区时一律丢弃部分输出。
  */
 const TIMEOUT_MS = 5000;
 
@@ -20,17 +17,25 @@ export const runCommand: RunCommand = (file, args) =>
 		execFile(
 			file,
 			args,
-			{ timeout: TIMEOUT_MS, maxBuffer: MAX_BUFFER, encoding: "utf8" },
+			{
+				timeout: TIMEOUT_MS,
+				maxBuffer: MAX_BUFFER,
+				encoding: "utf8",
+				env: process.platform === "win32" ? process.env : { ...process.env, LC_ALL: "C" },
+			},
 			(error, stdout, stderr) => {
 				const code = error && typeof error.code === "number" ? error.code : 0;
 
-				if (stdout === "" && stderr !== "") {
-					reject(new Error(`${file} 执行失败: ${stderr.trim().split("\n")[0]}`));
-					return;
-				}
-				// 超时或找不到可执行文件时 stdout 与 stderr 都可能是空的, 此时只能靠 error 判定。
-				if (stdout === "" && error && typeof error.code !== "number") {
-					reject(new Error(`${file} 执行失败: ${error.message}`));
+				if (error && (error.killed || error.signal || typeof error.code !== "number")) {
+					const reason =
+						typeof error.code === "string"
+							? error.code
+							: error.killed
+								? "timed out"
+								: error.signal;
+					reject(
+						new Error(`${file}: ${reason ?? "could not execute"}`, { cause: error })
+					);
 					return;
 				}
 
@@ -38,3 +43,16 @@ export const runCommand: RunCommand = (file, args) =>
 			}
 		);
 	});
+
+export async function runChecked(
+	run: RunCommand,
+	file: string,
+	args: string[],
+	allowNoMatch = false
+): ReturnType<RunCommand> {
+	const result = await run(file, args);
+	if (result.code === 0) return result;
+	if (allowNoMatch && result.code === 1 && !result.stdout.trim() && !result.stderr.trim())
+		return result;
+	throw new Error(`${file}: exit ${result.code}`);
+}

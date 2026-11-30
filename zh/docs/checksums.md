@@ -28,13 +28,9 @@
 
 ## 安装目录不可写时
 
-在 Windows 和 Linux 上，安装目录通常只有管理员能写，而插件从不提权。它会把修好的 `product.json` 存到临时目录，再在通知里给出完成剩余步骤的命令，并附带「复制命令」按钮：
+安装目录需要管理员权限时，点击「复制命令」。在 Windows 上，将命令粘贴到以管理员身份打开的 PowerShell。在 macOS 和 Linux 上，将命令粘贴到 Bash 或 Zsh，命令会使用 `sudo`。
 
-```sh
-sudo cp "…/product.json" "…/product.json.ect-orig.1.132.0" && sudo cp "/tmp/editor-console-toolkit/product.json" "…/product.json"
-```
-
-在有管理员权限的终端里执行它，然后完全退出并重启编辑器。Windows 上这条命令用的是 `copy /Y`，需要在以管理员身份运行的终端里执行。
+命令会先核对当前安装和待写文件，再替换 `product.json`。如果提示文件有变化，请重新执行修复或还原命令，生成新的命令。命令成功后，完全退出并重新打开编辑器。
 
 ## 确认支持哪些编辑器
 

@@ -8,7 +8,11 @@ export const csharpAdapter = createTemplateAdapter({
 	commentPrefix: "//",
 	blockComment: { open: "/*", close: "*/" },
 	quote: '"',
+	identifierExtra: "@",
+	optionalMember: true,
 	restrictedBlockKeywords: ["switch", "class", "struct", "interface", "enum", "record"],
 	escapeText: (raw, quote) => doubleBraces(escapeLiteral(raw, quote)),
-	render: ({ text, expr, q }) => `System.Console.WriteLine(${q}${text} {0}${q}, ${expr});`,
+	render: ({ text, expr, q }) =>
+		`System.Console.WriteLine(${q}${text} {0}${q}, (object)(${expr}));`,
+	legacyRender: ({ text, expr, q }) => `System.Console.WriteLine(${q}${text} {0}${q}, ${expr});`,
 });

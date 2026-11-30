@@ -1,18 +1,10 @@
 import type { Listener, ProcessEntry, RunCommand, ScanOptions } from "../types";
+import { runChecked } from "./exec";
 import { mergeListeners, parseEndpoint } from "./address";
-import { parsePsIdentities } from "./identity";
+import { parsePsIdentity } from "./identity";
 
 /**
- * macOS 采集: 3 次固定调用, 与端口数量无关。
- *
- * 1. `lsof -FpcnLRP` 一次拿到 pid, ppid(`R`), 完整进程名(`c`), 用户(`L`), 协议(`P`) 与
- *    地址:端口(`n`) —— 必须用 `-F`, 默认表格输出会把 COMMAND 列截断到 9 字符
- *    (`ControlCenter` 会变成 `ControlCe`);
- * 2. `ps -ww -o pid=,etime=,args=` 批量拿运行时长与完整命令行;
- * 3. `ps -ww -o pid=,lstart=` 批量拿创建标识, 终止前与命令行一起比对 PID 复用;
- * 4. `lsof -d cwd` 批量拿工作目录。
- *
- * 后两步都接受逗号分隔的 PID 列表, 按 `PID_CHUNK` 分块以免超出 argv 长度上限。
+ * macOS 采集。取得候选 PID 后, 用两次身份采样确认第二次端点扫描时仍是同一进程。
  */
 const PID_CHUNK = 256;
 
@@ -34,6 +26,7 @@ export function parseLsofListeners(stdout: string): LsofProcess[] {
 	const processes: LsofProcess[] = [];
 	let current: LsofProcess | null = null;
 	let protocol: "TCP" | "UDP" | null = null;
+	let ipv6 = false;
 
 	for (const line of stdout.split("\n")) {
 		if (line === "") continue;
@@ -48,6 +41,7 @@ export function parseLsofListeners(stdout: string): LsofProcess[] {
 					: null;
 				if (current) processes.push(current);
 				protocol = null;
+				ipv6 = false;
 				break;
 			}
 			case "R":
@@ -61,6 +55,10 @@ export function parseLsofListeners(stdout: string): LsofProcess[] {
 				break;
 			case "f":
 				protocol = null;
+				ipv6 = false;
+				break;
+			case "t":
+				ipv6 = value === "IPv6";
 				break;
 			case "P":
 				protocol = value === "UDP" ? "UDP" : "TCP";
@@ -68,7 +66,10 @@ export function parseLsofListeners(stdout: string): LsofProcess[] {
 			case "n": {
 				if (!current || !protocol) break;
 				const endpoint = parseEndpoint(value);
-				if (endpoint) current.listeners.push({ protocol, ...endpoint });
+				if (endpoint) {
+					const address = ipv6 && value.startsWith("*:") ? "::" : endpoint.address;
+					current.listeners.push({ protocol, port: endpoint.port, address });
+				}
 				break;
 			}
 			default:
@@ -79,14 +80,17 @@ export function parseLsofListeners(stdout: string): LsofProcess[] {
 	return processes.filter(process => process.listeners.length > 0);
 }
 
-/** 解析 `ps -ww -o pid=,etime=,args=`; 命令行本身含空格, 所以只切前两列。 */
-export function parsePsDetails(stdout: string): Map<number, { etime: string; command: string }> {
-	const details = new Map<number, { etime: string; command: string }>();
+/** 同一条 ps 记录同时提供创建时间和命令行。 */
+export function parsePsDetails(
+	stdout: string
+): Map<number, { etime: string; command: string; created: string }> {
+	const details = new Map<number, { etime: string; command: string; created: string }>();
 
 	for (const line of stdout.split("\n")) {
 		const match = /^\s*(\d+)\s+(\S+)\s+(.*)$/.exec(line);
 		if (!match) continue;
-		details.set(Number(match[1]), { etime: match[2], command: match[3] });
+		const identity = parsePsIdentity(match[3]);
+		if (identity) details.set(Number(match[1]), { etime: match[2], ...identity });
 	}
 
 	return details;
@@ -121,28 +125,46 @@ function chunk<T>(items: T[], size: number): T[][] {
 export async function scanDarwin(run: RunCommand, options: ScanOptions): Promise<ProcessEntry[]> {
 	const args = ["-nP", "-iTCP", "-sTCP:LISTEN"];
 	if (options.includeUdp) args.push("-iUDP");
-	args.push("-FpcnLRP");
+	args.push("-FpcnLRPt");
 
-	const { stdout } = await run("lsof", args);
-	const processes = parseLsofListeners(stdout);
+	const { stdout } = await runChecked(run, "lsof", args, true);
+	let processes = parseLsofListeners(stdout);
 	if (processes.length === 0) return [];
 
 	const pids = processes.map(process => process.pid);
-	const details = new Map<number, { etime: string; command: string }>();
-	const identities = new Map<number, string>();
+	const groups = chunk(pids, PID_CHUNK).map(group => group.join(","));
+	const details: ReturnType<typeof parsePsDetails> = new Map();
 	const cwds = new Map<number, string>();
+	const readDetails = async (list: string) =>
+		parsePsDetails(
+			(
+				await runChecked(
+					run,
+					"ps",
+					["-ww", "-o", "pid=,etime=,lstart=,args=", "-p", list],
+					true
+				)
+			).stdout
+		);
+	for (const list of groups) {
+		for (const [pid, detail] of await readDetails(list)) details.set(pid, detail);
 
-	for (const group of chunk(pids, PID_CHUNK)) {
-		const list = group.join(",");
-		const ps = await run("ps", ["-ww", "-o", "pid=,etime=,args=", "-p", list]);
-		for (const [pid, detail] of parsePsDetails(ps.stdout)) details.set(pid, detail);
-
-		const identitiesOutput = await run("ps", ["-ww", "-o", "pid=,lstart=", "-p", list]);
-		for (const [pid, identity] of parsePsIdentities(identitiesOutput.stdout))
-			identities.set(pid, identity);
-
-		const cwd = await run("lsof", ["-a", "-p", list, "-d", "cwd", "-Fpn"]);
+		const cwd = await runChecked(run, "lsof", ["-a", "-p", list, "-d", "cwd", "-Fpn"], true);
 		for (const [pid, path] of parseLsofCwd(cwd.stdout)) cwds.set(pid, path);
+	}
+	if (details.size) {
+		processes = parseLsofListeners((await runChecked(run, "lsof", args, true)).stdout);
+		for (const list of groups) {
+			const current = await readDetails(list);
+			for (const pid of list.split(",").map(Number)) {
+				const first = details.get(pid);
+				const second = current.get(pid);
+				if (first?.created !== second?.created || first?.command !== second?.command) {
+					details.delete(pid);
+					cwds.delete(pid);
+				}
+			}
+		}
 	}
 
 	return processes.map(process => {
@@ -153,7 +175,7 @@ export async function scanDarwin(run: RunCommand, options: ScanOptions): Promise
 			user: process.user,
 			name: process.name,
 			command: detail?.command ?? process.name,
-			created: identities.get(process.pid) ?? null,
+			created: detail?.created ?? null,
 			cwd: cwds.get(process.pid) ?? null,
 			etime: detail?.etime ?? "",
 			listeners: mergeListeners(process.listeners),

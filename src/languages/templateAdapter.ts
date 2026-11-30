@@ -1,6 +1,7 @@
 import { markerPatternFor } from "../core/logMarker";
 import { resolveSelection } from "../core/selectionResolver";
-import { locateAnchor } from "../core/statementScanner";
+import { createSnapshot } from "../core/snapshot";
+import { classifyOffset, locateAnchor, toLexConfig } from "../core/statementScanner";
 import type { ScanConfig } from "../core/statementScanner";
 import type {
 	DocumentSnapshot,
@@ -32,8 +33,11 @@ export type TemplateSpec = {
 	readonly quote: '"' | "'";
 	/** 追加到标识符字符集的字符, 例如 PHP 的 `$`. */
 	readonly identifierExtra?: string;
+	readonly optionalMember?: boolean;
 	/** 语言有正则字面量时开启: 词法层把 `/.../` 与除法区分开. */
 	readonly regexLiterals?: boolean;
+	readonly luaLongBrackets?: boolean;
+	readonly phpHashComments?: boolean;
 	/** 字符串定界符, 默认 `"` 与 `'`. 可以是多字符, 例如 Python 的 `'''`; 匹配时长的优先. */
 	readonly stringDelimiters?: readonly string[];
 	/** 块注释的开闭符; 没有块注释的语言(Python, Ruby, Elixir)不填. */
@@ -47,9 +51,24 @@ export type TemplateSpec = {
 	/** 覆盖默认转义, 用于插值语言与格式串语言. */
 	readonly escapeText?: (raw: string, quote: string) => string;
 	readonly render: (ctx: RenderContext) => string;
+	readonly legacyRender?: (ctx: RenderContext) => string;
 };
 
 const DEFAULT_DELIMITERS = ['"', "'"] as const;
+
+function logShape(render: TemplateSpec["render"], q: string): RegExp {
+	const text = "ECT_LABEL_PLACEHOLDER";
+	const expr = "ECT_EXPRESSION_PLACEHOLDER";
+	const template = render({ text, bareText: text, expr, q });
+	return new RegExp(
+		"^" +
+			template
+				.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+				.replace(text, `(?:\\\\.|[^\\\\${q}])*`)
+				.replace(expr, "(.+)") +
+			"$"
+	);
+}
 
 export function createTemplateAdapter(spec: TemplateSpec): LanguageAdapter {
 	const identifierExtra = spec.identifierExtra ?? "";
@@ -58,12 +77,17 @@ export function createTemplateAdapter(spec: TemplateSpec): LanguageAdapter {
 		stringDelimiters: spec.stringDelimiters ?? DEFAULT_DELIMITERS,
 		blockComment: spec.blockComment,
 		regexLiterals: spec.regexLiterals,
+		luaLongBrackets: spec.luaLongBrackets,
+		phpHashComments: spec.phpHashComments,
 		restrictedBlockKeywords: spec.restrictedBlockKeywords,
 		blockStyle: spec.blockStyle,
 		blockOpenKeywords: spec.blockOpenKeywords,
 	};
 	const escape = spec.escapeText ?? ((raw: string, quote: string) => escapeLiteral(raw, quote));
+	const lexConfig = toLexConfig(scanConfig);
 	const pattern = markerPatternFor(spec.commentPrefix);
+	const shapes = [logShape(spec.render, spec.quote)];
+	if (spec.legacyRender) shapes.push(logShape(spec.legacyRender, spec.quote));
 
 	return {
 		id: spec.id,
@@ -74,7 +98,7 @@ export function createTemplateAdapter(spec: TemplateSpec): LanguageAdapter {
 			snapshot: DocumentSnapshot,
 			selection: SelectionLike
 		): ExpressionTarget | Unsupported {
-			return resolveSelection(snapshot, selection, identifierExtra);
+			return resolveSelection(snapshot, selection, identifierExtra, spec.optionalMember);
 		},
 
 		locateInsertion(
@@ -99,8 +123,47 @@ export function createTemplateAdapter(spec: TemplateSpec): LanguageAdapter {
 			};
 		},
 
+		managedLog(snapshot, index) {
+			const line = snapshot.lineAt(index);
+			const marker = pattern.exec(line.text);
+			if (!marker) return null;
+
+			const indent = /^[ \t]*/.exec(line.text)![0].length;
+			const offset = line.start + indent;
+			const rest = line.text.slice(indent);
+			const commented = rest.startsWith(spec.commentPrefix)
+				? spec.commentPrefix.length + Number(rest[spec.commentPrefix.length] === " ")
+				: null;
+			const bodyStart = indent + (commented ?? 0);
+			const body = line.text.slice(bodyStart, marker.index);
+			if (
+				!shapes.some(shape => {
+					const expression = shape.exec(body)?.[1];
+					if (!expression) return false;
+					return hasStandaloneExpression(
+						createSnapshot(expression, snapshot.languageId, snapshot.eol),
+						lexConfig
+					);
+				})
+			)
+				return null;
+			if (classifyOffset(snapshot, offset, scanConfig) !== "code") return null;
+
+			const markerStart = marker.index + marker[0].indexOf(spec.commentPrefix);
+			const context =
+				commented === null
+					? snapshot
+					: createSnapshot(line.text.slice(bodyStart), snapshot.languageId, snapshot.eol);
+			const markerOffset =
+				commented === null ? line.start + markerStart : markerStart - bodyStart;
+			if (classifyOffset(context, markerOffset, scanConfig) !== "code") return null;
+
+			return { offset, commented };
+		},
+
 		markerPattern(): RegExp {
 			return pattern;
 		},
 	};
 }
+import { hasStandaloneExpression } from "../core/lexer";

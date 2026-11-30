@@ -8,6 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { chromium } from "playwright-core";
 import sharp from "sharp";
 
@@ -82,19 +83,150 @@ export function parseArgs(repo) {
  * @param {object} o
  * @param {string} o.repo 扩展仓库根目录
  * @param {string} o.id 短标识, 用于配置目录名(IPC socket 路径不能超过 103 字节, 所以要短)
- * @param {number} o.port 默认调试端口
  * @param {(ws: string) => void} [o.setup] 在工作区目录里准备文件
  * @param {object} [o.settings] 额外的用户设置
  * @param {string[]} [o.open] 启动时打开的文件(相对工作区)
  */
 export async function launch(o) {
+	const explicit = process.env.SHOOT_PORT;
+	const port = explicit === undefined ? 0 : Number(explicit);
+	if (explicit !== undefined && (!/^\d+$/.test(explicit) || port < 1 || port >= 65535)) {
+		throw new Error("SHOOT_PORT 必须是 1 到 65534 之间的端口");
+	}
+	if (port && debugPortOwners(port).length) throw new Error(`SHOOT_PORT ${port} 已被占用`);
+
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), `${o.id}-shoot-`));
+	const state = {};
+	const removeProfile = () => fs.rmSync(root, { recursive: true, force: true });
+	const onExit = () => {
+		state.proc?.kill();
+		removeProfile();
+	};
+	process.once("exit", onExit);
+
+	let closing;
+	const close = () => (closing ??= closeOnce());
+	const onInterrupt = () => {
+		void close().finally(() => process.exit(130));
+	};
+	const onTerminate = () => {
+		void close().finally(() => process.exit(143));
+	};
+	process.once("SIGINT", onInterrupt);
+	process.once("SIGTERM", onTerminate);
+
+	async function closeOnce() {
+		try {
+			await state.browser?.close().catch(() => {});
+		} finally {
+			const proc = state.proc;
+			if (proc?.pid && proc.exitCode === null && proc.signalCode === null) {
+				const exited = once(proc, "exit").catch(() => {});
+				proc.kill();
+				await raceExit(exited);
+				if (proc.exitCode === null && proc.signalCode === null) {
+					proc.kill("SIGKILL");
+					await raceExit(exited);
+				}
+			}
+			process.removeListener("exit", onExit);
+			process.removeListener("SIGINT", onInterrupt);
+			process.removeListener("SIGTERM", onTerminate);
+			removeProfile();
+		}
+	}
+	try {
+		return await connectWorkbench(o, root, port, state, close);
+	} catch (error) {
+		await close();
+		throw error;
+	}
+}
+
+async function raceExit(exit) {
+	let timer;
+	try {
+		await Promise.race([
+			exit,
+			new Promise(resolve => {
+				timer = setTimeout(resolve, 1500);
+			}),
+		]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+function debugPortOwners(port) {
+	const result = spawnSync("/usr/sbin/lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-t"], {
+		encoding: "utf8",
+		timeout: 2000,
+	});
+	if (result.error || (result.status !== 0 && !(result.status === 1 && !result.stderr))) {
+		throw new Error("无法确认 VS Code 调试端口的监听进程", { cause: result.error });
+	}
+	return [...new Set(result.stdout.trim().split(/\s+/).filter(Boolean).map(Number))];
+}
+
+export function ownsDebugPort(owners, pid) {
+	return Number.isInteger(pid) && owners.length === 1 && owners[0] === pid;
+}
+
+export function debugWebSocket(port, advertised, expectedPath) {
+	let url;
+	try {
+		url = new URL(advertised);
+	} catch {
+		return undefined;
+	}
+	if (
+		url.protocol !== "ws:" ||
+		url.hostname !== "127.0.0.1" ||
+		Number(url.port) !== port ||
+		url.username ||
+		url.password ||
+		url.search ||
+		url.hash ||
+		!/^\/devtools\/browser\/[0-9a-f-]+$/i.test(url.pathname) ||
+		(expectedPath && url.pathname !== expectedPath)
+	)
+		return undefined;
+	return url.href;
+}
+
+async function getDebugAddress(profile, requestedPort, pid) {
+	let port = requestedPort;
+	let expectedPath;
+	if (port === 0) {
+		try {
+			const [value, pathname] = fs
+				.readFileSync(path.join(profile, "DevToolsActivePort"), "utf8")
+				.trim()
+				.split(/\r?\n/);
+			port = Number(value);
+			expectedPath = pathname;
+			if (!Number.isInteger(port) || port < 1 || port > 65535 || !expectedPath)
+				return undefined;
+		} catch (error) {
+			if (error.code === "ENOENT") return undefined;
+			throw error;
+		}
+	}
+	if (!ownsDebugPort(debugPortOwners(port), pid)) return undefined;
+	const version = await fetch(`http://127.0.0.1:${port}/json/version`, {
+		signal: AbortSignal.timeout(1000),
+		redirect: "error",
+	})
+		.then(response => (response.ok ? response.json() : null))
+		.catch(() => null);
+	const address = version && debugWebSocket(port, version.webSocketDebuggerUrl, expectedPath);
+	return address && ownsDebugPort(debugPortOwners(port), pid) ? address : undefined;
+}
+
+async function connectWorkbench(o, root, port, state, close) {
 	const { out, readme, only } = parseArgs(o.repo);
 	const app = process.env.VSCODE_APP || "/Applications/Visual Studio Code.app";
 	const code = path.join(app, "Contents/MacOS/Code");
-	const port = Number(process.env.SHOOT_PORT || o.port);
-	// 配置目录, 工作区与扩展目录每次重建, 不残留上次的窗口布局; 工作区放在 ~/.cache 下, 截图里的路径短且不暴露仓库位置
-	const root = path.join(os.homedir(), ".cache", `${o.id}-shoot`);
-	fs.rmSync(root, { recursive: true, force: true });
 	const profile = path.join(root, "p");
 	const ws = path.join(root, "demo");
 	const settingsFile = path.join(profile, "User", "settings.json");
@@ -147,6 +279,7 @@ export async function launch(o) {
 			"--extensions-dir",
 			path.join(root, "ext"),
 			...extArgs,
+			"--remote-debugging-address=127.0.0.1",
 			`--remote-debugging-port=${port}`,
 			"--disable-workspace-trust",
 			"--skip-welcome",
@@ -156,24 +289,32 @@ export async function launch(o) {
 		],
 		{ stdio: "ignore" }
 	);
-	const kill = () => {
-		try {
-			proc.kill();
-		} catch {}
-	};
-	process.on("exit", kill);
+	state.proc = proc;
+	let spawnError;
+	proc.on("error", error => {
+		spawnError = error;
+	});
 
 	let browser;
-	for (let i = 0; i < 60 && !browser; i++) {
-		await sleep(1000);
+	const deadline = Date.now() + 60_000;
+	while (!browser && Date.now() < deadline) {
+		if (spawnError) throw spawnError;
+		if (proc.exitCode !== null || proc.signalCode !== null) {
+			throw new Error("本轮 VS Code 在调试端点就绪前退出");
+		}
+		const address = await getDebugAddress(profile, port, proc.pid);
+		if (!address) {
+			await sleep(250);
+			continue;
+		}
 		try {
-			browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
-		} catch {}
+			browser = await chromium.connectOverCDP(address, { timeout: 2000 });
+		} catch {
+			await sleep(250);
+		}
 	}
-	if (!browser) {
-		kill();
-		throw new Error("连不上 VS Code 的调试端口");
-	}
+	if (!browser) throw new Error("连不上本轮 VS Code 的调试端口");
+	state.browser = browser;
 	let page;
 	for (let i = 0; i < 60 && !page; i++) {
 		for (const c of browser.contexts())
@@ -189,10 +330,7 @@ export async function launch(o) {
 			}
 		if (!page) await sleep(1000);
 	}
-	if (!page) {
-		kill();
-		throw new Error("没找到工作台页面");
-	}
+	if (!page) throw new Error("没找到本轮 VS Code 的工作台页面");
 	await page.waitForSelector(".monaco-workbench .part.editor", { timeout: 60000 });
 
 	// 固定内容区大小: Electron 不支持 Browser.setWindowBounds, 改用设备尺寸模拟, 与实际窗口大小无关
@@ -319,10 +457,7 @@ export async function launch(o) {
 			}
 			return file;
 		},
-		async close() {
-			await browser.close().catch(() => {});
-			kill();
-		},
+		close,
 	};
 	return h;
 }

@@ -4,7 +4,7 @@ export const luaAdapter = createTemplateAdapter({
 	id: "lua",
 	languageIds: ["lua"],
 	commentPrefix: "--",
-	blockComment: { open: "--[[", close: "]]" },
+	luaLongBrackets: true,
 	quote: '"',
 	blockStyle: "keyword",
 	blockOpenKeywords: ["function", "if", "for", "while", "repeat", "do"],

@@ -1,13 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import {
-	backupName,
-	computeChecksum,
-	manualApplyCommand,
-	manualRestoreCommand,
-	planApply,
-	staleBackups,
-} from "../../src/checksums/core";
+import { backupName, computeChecksum, planApply, staleBackups } from "../../src/checksums/core";
 
 /**
  * 纯核心的回归覆盖。
@@ -36,7 +29,6 @@ describe("computeChecksum", () => {
 		expect(computeChecksum(bytes("hello"))).not.toMatch(/=/);
 	});
 });
-
 describe("planApply", () => {
 	it("没有 checksums 字段时不做任何事", () => {
 		const plan = planApply(JSON.stringify({ nameShort: "Code" }), () => "anything");
@@ -132,43 +124,5 @@ describe("staleBackups", () => {
 
 	it("前缀之后没有版本段的文件不算备份", () => {
 		expect(staleBackups(["product.json.ect-orig."], "1.132.0")).toEqual([]);
-	});
-});
-
-describe("manualApplyCommand", () => {
-	const paths = { product: "/app/product.json", staged: "/tmp/ect/product.json" };
-
-	it("备份还不存在时, 先备份再写回", () => {
-		expect(manualApplyCommand("darwin", { ...paths, backupToCreate: "/app/backup" })).toBe(
-			'sudo cp "/app/product.json" "/app/backup" && sudo cp "/tmp/ect/product.json" "/app/product.json"'
-		);
-	});
-
-	it("备份已存在时只写回", () => {
-		expect(manualApplyCommand("linux", paths)).toBe(
-			'sudo cp "/tmp/ect/product.json" "/app/product.json"'
-		);
-	});
-
-	it("Windows 用 copy /Y", () => {
-		expect(manualApplyCommand("win32", { ...paths, backupToCreate: "/app/backup" })).toBe(
-			'copy /Y "/app/product.json" "/app/backup" && copy /Y "/tmp/ect/product.json" "/app/product.json"'
-		);
-	});
-});
-
-describe("manualRestoreCommand", () => {
-	const paths = { product: "/app/product.json", backup: "/app/backup" };
-
-	it("从备份写回", () => {
-		expect(manualRestoreCommand("darwin", paths)).toBe(
-			'sudo cp "/app/backup" "/app/product.json"'
-		);
-	});
-
-	it("Windows 用 copy /Y", () => {
-		expect(manualRestoreCommand("win32", paths)).toBe(
-			'copy /Y "/app/backup" "/app/product.json"'
-		);
 	});
 });

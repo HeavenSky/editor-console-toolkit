@@ -1,8 +1,7 @@
-import { createHash } from "node:crypto";
-
 import { describe, expect, it } from "vitest";
 
 import { backupName, computeChecksum } from "../../src/checksums/core";
+import { LOCK_NAME } from "../../src/checksums/manual";
 import { applyChecksums, restoreChecksums } from "../../src/checksums/runner";
 import type { FsSeam, RunContext } from "../../src/checksums/types";
 
@@ -17,16 +16,11 @@ const APP_ROOT = "/app";
 const STAGING = "/tmp/ect";
 const VERSION = "1.132.0";
 
-/** 与 `runner.ts` 的 `installKey` 同一规则; 不直接导出是为了钉住对外可见的路径形态。 */
-const installKey = (appRoot: string): string =>
-	createHash("sha1").update(appRoot).digest("hex").slice(0, 12);
-
 const CORE = "vs/workbench/workbench.desktop.main.js";
 const CORE_PATH = `${APP_ROOT}/out/${CORE}`;
 const PRODUCT = `${APP_ROOT}/product.json`;
 const BACKUP = `${APP_ROOT}/${backupName(VERSION)}`;
-const TEMP = `${APP_ROOT}/product.json.ect-tmp`;
-const STAGED = `${STAGING}/${installKey(APP_ROOT)}/${VERSION}/product.json`;
+const isTemp = (path: string) => path.startsWith(`${APP_ROOT}/.ect-checksums-`);
 
 const encoder = new TextEncoder();
 
@@ -61,9 +55,10 @@ function fake(
 ): Fake {
 	const files = new Map(Object.entries(initial));
 	const dirs = new Set<string>();
+	let generation = 0;
 
 	const readText = (path: string): string => {
-		const content = files.get(path);
+		const content = files.get(path) ?? (path.endsWith("/package.json") ? "{}" : undefined);
 		if (content === undefined) throw errno("ENOENT");
 		return content;
 	};
@@ -72,22 +67,23 @@ function fake(
 		if (denyWrite(path)) throw errno(code);
 		files.set(path, content);
 	};
+	const exclusive = (path: string, content: string): void => {
+		if (files.has(path)) throw errno("EEXIST");
+		write(path, content);
+	};
 
 	const fs: FsSeam = {
 		exists: path => files.has(path),
-		readText,
 		readBytes: path => encoder.encode(readText(path)),
-		writeText: write,
-		copy: (from, to) => {
-			write(to, readText(from));
-		},
+		writeBytes: (path, bytes) => exclusive(path, new TextDecoder().decode(bytes)),
+		link: (from, to) => exclusive(to, readText(from)),
 		rename: (from, to) => {
 			write(to, readText(from));
 			files.delete(from);
 		},
 		remove: path => {
 			if (denyWrite(path)) throw errno(code);
-			files.delete(path);
+			if (!files.delete(path)) throw errno("ENOENT");
 		},
 		list: dir =>
 			[...files.keys()]
@@ -95,9 +91,22 @@ function fake(
 					path => path.startsWith(`${dir}/`) && !path.slice(dir.length + 1).includes("/")
 				)
 				.map(path => path.slice(dir.length + 1)),
-		ensureDir: path => {
-			dirs.add(path);
+		mode: path => {
+			readText(path);
+			return 0o644;
 		},
+		resolve: path => path,
+		acquireLock: path => exclusive(path, ""),
+		removeDir: path => {
+			dirs.delete(path);
+		},
+		temporaryDir: (parent, prefix) => {
+			const path = `${parent}/${prefix}${++generation}`;
+			if (denyWrite(path)) throw errno(code);
+			dirs.add(path);
+			return path;
+		},
+		privateStagingDir: parent => fs.temporaryDir(parent, "editor-console-toolkit-"),
 	};
 
 	return { fs, files, dirs };
@@ -118,7 +127,7 @@ const FRESH = computeChecksum(encoder.encode(PATCHED));
 describe("applyChecksums", () => {
 	it("首次修复: 建备份, 原子替换 product.json, 不留临时文件", () => {
 		const original = product({ [CORE]: "stale" });
-		const { fs, files } = fake({ [PRODUCT]: original, [CORE_PATH]: PATCHED });
+		const { fs, files, dirs } = fake({ [PRODUCT]: original, [CORE_PATH]: PATCHED });
 
 		const outcome = applyChecksums(context(fs));
 
@@ -126,7 +135,8 @@ describe("applyChecksums", () => {
 		expect(outcome.changed).toBe(1);
 		expect(files.get(BACKUP)).toBe(original);
 		expect(checksumsOf(files.get(PRODUCT) ?? "")[CORE]).toBe(FRESH);
-		expect(files.has(TEMP)).toBe(false);
+		expect([...files.keys()].some(isTemp)).toBe(false);
+		expect(dirs.size).toBe(0);
 	});
 
 	it("备份已存在时不覆盖它", () => {
@@ -188,37 +198,36 @@ describe("applyChecksums", () => {
 		const outcome = applyChecksums(context(fs));
 
 		expect(outcome.kind).toBe("permission-denied");
-		expect(outcome.stagedPath).toBe(STAGED);
-		expect(outcome.command).toBe(
-			`sudo cp "${PRODUCT}" "${BACKUP}" && sudo cp "${STAGED}" "${PRODUCT}"`
+		expect(outcome.stagedPath).toMatch(
+			/^\/tmp\/ect\/editor-console-toolkit-\d+\/product\.json$/
 		);
+		expect(outcome.command).toMatch(/^sudo \/bin\/sh -c /);
+		expect(outcome.command).toContain(`'${outcome.stagedPath}'`);
 		// 原文一个字节都没动, 修好的内容在暂存文件里等着用户自己写回。
 		expect(files.get(PRODUCT)).toBe(original);
-		expect(checksumsOf(files.get(STAGED) ?? "")[CORE]).toBe(FRESH);
-		expect(files.has(TEMP)).toBe(false);
+		expect(checksumsOf(files.get(outcome.stagedPath!) ?? "")[CORE]).toBe(FRESH);
+		expect([...files.keys()].some(isTemp)).toBe(false);
 	});
 
-	it("备份已存在时的手动命令只有写回一步", () => {
+	it("已有备份时仍用同一事务生成手动命令", () => {
 		const { fs } = fake(
 			{ [PRODUCT]: product({ [CORE]: "stale" }), [CORE_PATH]: PATCHED, [BACKUP]: "earlier" },
-			path => path === TEMP || path === PRODUCT
+			path => isTemp(path) || path === PRODUCT
 		);
 
 		const outcome = applyChecksums(context(fs));
 
-		expect(outcome.command).toBe(`sudo cp "${STAGED}" "${PRODUCT}"`);
-		expect(outcome.command).not.toContain("&&");
+		expect(outcome.kind).toBe("permission-denied");
+		expect(outcome.command).toContain(`'${backupName(VERSION)}'`);
 	});
 
-	it("Windows 的手动命令用 copy /Y", () => {
+	it("Windows 的手动命令是 PowerShell 事务", () => {
 		const { fs } = fake(
 			{ [PRODUCT]: product({ [CORE]: "stale" }), [CORE_PATH]: PATCHED, [BACKUP]: "earlier" },
 			path => path.startsWith(`${APP_ROOT}/`)
 		);
 
-		expect(applyChecksums(context(fs, "win32")).command).toBe(
-			`copy /Y "${STAGED}" "${PRODUCT}"`
-		);
+		expect(applyChecksums(context(fs, "win32")).command).toContain("[IO.File]::Replace(");
 	});
 
 	it("两个安装共用暂存目录时各用各的暂存文件, 互不复写", () => {
@@ -226,7 +235,7 @@ describe("applyChecksums", () => {
 		const appRootB = "/apps/cursor";
 		const productA = product({ [CORE]: "stale" });
 		const productB = product({ [CORE]: "stale-b" });
-		const { fs } = fake(
+		const { fs, files } = fake(
 			{
 				[`${appRootA}/product.json`]: productA,
 				[`${appRootA}/out/${CORE}`]: PATCHED,
@@ -238,29 +247,42 @@ describe("applyChecksums", () => {
 
 		const stagedA = applyChecksums(context(fs, "darwin", appRootA)).stagedPath;
 		const stagedB = applyChecksums(context(fs, "darwin", appRootB)).stagedPath;
+		const stagedRepeat = applyChecksums(context(fs, "darwin", appRootA)).stagedPath;
 
 		expect(stagedA).not.toBe(stagedB);
+		expect(stagedRepeat).not.toBe(stagedA);
 		// A 先前提示的手动命令引用 stagedA: 它必须仍然装着 A 的内容, 而不是被 B 复写。
-		expect(checksumsOf(fs.readText(stagedA as string))[CORE]).toBe(FRESH);
-		expect(checksumsOf(fs.readText(stagedB as string))[CORE]).toBe(
+		expect(checksumsOf(files.get(stagedA!)!)[CORE]).toBe(FRESH);
+		expect(checksumsOf(files.get(stagedB!)!)[CORE]).toBe(
 			computeChecksum(encoder.encode("patched core b"))
 		);
 	});
 
 	it("非权限类写失败如实报告, 并清掉临时文件", () => {
 		const original = product({ [CORE]: "stale" });
-		const { fs, files } = fake(
-			{ [PRODUCT]: original, [CORE_PATH]: PATCHED },
-			path => path === TEMP,
-			"ENOSPC"
-		);
+		const { fs, files } = fake({ [PRODUCT]: original, [CORE_PATH]: PATCHED }, isTemp, "ENOSPC");
 
 		const outcome = applyChecksums(context(fs));
 
 		expect(outcome.kind).toBe("write-failed");
 		expect(outcome.detail).toContain("ENOSPC");
 		expect(files.get(PRODUCT)).toBe(original);
-		expect(files.has(TEMP)).toBe(false);
+		expect([...files.keys()].some(isTemp)).toBe(false);
+	});
+
+	it("安装锁已存在时修复和还原均不写入或清除它", () => {
+		const lock = `${APP_ROOT}/${LOCK_NAME}`;
+		const original = product({ [CORE]: "stale" });
+		const { fs, files } = fake({
+			[PRODUCT]: original,
+			[BACKUP]: "first",
+			[lock]: "another process",
+		});
+		expect(applyChecksums(context(fs)).kind).toBe("write-failed");
+		expect(restoreChecksums(context(fs)).kind).toBe("write-failed");
+		expect(files.get(lock)).toBe("another process");
+		expect(files.get(PRODUCT)).toBe(original);
+		expect(files.get(BACKUP)).toBe("first");
 	});
 
 	it("顺手清理旧版本留下的自家备份, 但不碰当前备份与上游命名的文件", () => {
@@ -300,33 +322,34 @@ describe("restoreChecksums", () => {
 		expect(outcome.kind).toBe("restored");
 		expect(files.get(PRODUCT)).toBe("original");
 		expect(files.has(BACKUP)).toBe(false);
-		expect(files.has(TEMP)).toBe(false);
+		expect([...files.keys()].some(isTemp)).toBe(false);
 	});
 
 	it("写回失败时备份仍然在, 不会两份都丢", () => {
 		const { fs, files } = fake(
 			{ [PRODUCT]: "patched", [BACKUP]: "original" },
-			path => path === TEMP || path === PRODUCT
+			path => isTemp(path) || path === PRODUCT
 		);
 
 		const outcome = restoreChecksums(context(fs));
 
 		expect(outcome.kind).toBe("permission-denied");
-		expect(outcome.stagedPath).toBeUndefined();
-		expect(outcome.command).toBe(`sudo cp "${BACKUP}" "${PRODUCT}"`);
+		expect(files.get(outcome.stagedPath!)).toBe("original");
+		expect(outcome.command).toContain("'restore'");
 		expect(files.get(PRODUCT)).toBe("patched");
 		expect(files.get(BACKUP)).toBe("original");
 	});
 
 	it("备份读不出来时是读取失败", () => {
 		const { fs } = fake({ [PRODUCT]: "patched" });
-		// exists 为真但读取抛错的情况: 用一个只在 readText 阶段失败的备份路径模拟不可读。
 		const broken: FsSeam = {
 			...fs,
 			exists: () => true,
-			readText: () => {
-				throw errno("EACCES");
+			readBytes: path => {
+				if (path === BACKUP) throw errno("EACCES");
+				return fs.readBytes(path);
 			},
+			mode: path => (path === BACKUP ? 0o644 : fs.mode(path)),
 		};
 
 		const outcome = restoreChecksums(context(broken));

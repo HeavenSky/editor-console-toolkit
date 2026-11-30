@@ -2,12 +2,102 @@ import { describe, expect, it } from "vitest";
 
 import { planEdits, planToggleAllLogs } from "../src/core/planEdits";
 import { javascriptAdapter } from "../src/languages/adapters/javascript";
+import { luaAdapter } from "../src/languages/adapters/lua";
+import { phpAdapter } from "../src/languages/adapters/php";
 import { pythonAdapter } from "../src/languages/adapters/python";
 
 import { apply, caretIn, snap } from "./helpers";
 
 const PREFIX = "[D]";
 const js = javascriptAdapter;
+
+describe("编辑安全边界", () => {
+	it("两个切换入口只改真正拥有 ect:v1 标记的日志", () => {
+		const example = "console.log('value:', value); // ect:v1";
+		const text = [
+			"const tpl = `",
+			example,
+			"`;",
+			"/*",
+			example,
+			"*/",
+			"work(); // ect:v1",
+			"console.log('value:', value); work(); // ect:v1",
+		].join("\n");
+		const snapshot = snap(text);
+		expect(planToggleAllLogs(snapshot, js).edits).toEqual([]);
+		for (const line of [1, 4, 6, 7]) {
+			const active = snapshot.lineAt(line).start + 4;
+			const plan = planEdits(snapshot, js, PREFIX, [{ anchor: active, active }], "toggle");
+			expect(plan.edits.some(edit => edit.kind === "delete")).toBe(false);
+		}
+	});
+
+	it("一次删除文件末尾的连续日志, 保留前一行正文", () => {
+		const text =
+			"use(a);\r\nconsole.log('a:', a); // ect:v1\r\n// console.log('b:', b); // ect:v1";
+		const snapshot = snap(text, "typescript", "\r\n");
+		const selections = [1, 2].map(line => {
+			const active = snapshot.lineAt(line).start;
+			return { anchor: active, active };
+		});
+		const plan = planEdits(snapshot, js, PREFIX, selections, "toggle");
+		expect(plan.edits).toHaveLength(1);
+		expect(apply(text, plan)).toBe("use(a);");
+	});
+
+	it.each([
+		"if (ready)\n  work(value);\nelse\n  fallback();",
+		"if (ready) work(value);\n\n// note\nelse fallback();",
+		"const f = (value) => { return value; };",
+		"const f = (value) => value;",
+		"const f = () => { return work(value); };",
+	])("在控制流或作用域边界无法插入时保留原文", text => {
+		expect(planEdits(snap(text), js, PREFIX, [caretIn(text, "value")], "insert").edits).toEqual(
+			[]
+		);
+	});
+
+	it("日志落在 return 前的同一作用域", () => {
+		const text = "function f() {\n  return value;\n}";
+		const plan = planEdits(snap(text), js, PREFIX, [caretIn(text, "value")], "insert");
+		expect(apply(text, plan)).toContain(
+			"console.log('[D] value:', value); // ect:v1\n  return"
+		);
+	});
+
+	it.each([
+		[js, "typescriptreact", "const el = <Thing\n  prop={value}\n>children</Thing>;", "value"],
+		[js, "javascript", "const str = `outer ${`inner\nvalue\n`} end`;", "value"],
+		[luaAdapter, "lua", "local str = [==[\nvalue\n]==]", "value"],
+		[luaAdapter, "lua", "--[=[\nvalue\n]=]", "value"],
+		[phpAdapter, "php", "<?php\n# hide value", "value"],
+	] as const)(
+		"在适配器的多行标记、字符串与注释内跳过插入",
+		(adapter, languageId, text, token) => {
+			const plan = planEdits(
+				snap(text, languageId),
+				adapter,
+				PREFIX,
+				[caretIn(text, token)],
+				"insert"
+			);
+			expect(plan.edits).toEqual([]);
+		}
+	);
+
+	it("Python 块体缩进跳过空行与顶格注释", () => {
+		const text = "def f(value):\n# note\n\n    return value\n";
+		const plan = planEdits(
+			snap(text, "python"),
+			pythonAdapter,
+			PREFIX,
+			[caretIn(text, "value")],
+			"insert"
+		);
+		expect(apply(text, plan)).toContain("\n    print('[D] value:', value) # ect:v1\n# note");
+	});
+});
 
 describe("planEdits insert", () => {
 	it("在锚点行的下一行插入带标记的日志, 缩进跟随目标行", () => {

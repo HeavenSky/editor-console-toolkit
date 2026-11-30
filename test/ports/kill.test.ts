@@ -8,11 +8,14 @@ import type { RunCommand } from "../../src/ports/types";
  * 全程使用注入的假接缝与假时钟, **不真实终止任何进程**, 也不真的等待。
  */
 
+const FIRST_START = "Sat Nov  1 12:33:00 2025";
+const SECOND_START = "Sat Nov  1 12:33:01 2025";
 const target = (over: Partial<KillTarget> = {}): KillTarget => ({
 	pid: 41802,
 	expectedCommand: "node vite --host",
-	expectedCreated: "start-1",
+	expectedCreated: FIRST_START,
 	name: "node",
+	listeners: [{ protocol: "TCP", address: "127.0.0.1", port: 5173 }],
 	...over,
 });
 
@@ -49,24 +52,9 @@ function harness(options: {
 	const waited: number[] = [];
 	let realSignalCount = 0;
 	let identityReads = 0;
-	let createdReads = 0;
 
 	const run: RunCommand = async (file, args) => {
 		commands.push({ file, args });
-		if (file === "ps" && args.includes("lstart=")) {
-			if (options.runThrows !== undefined) throw new Error(options.runThrows);
-			createdReads += 1;
-			let created: string | null | undefined =
-				options.currentCreated === undefined ? "start-1" : options.currentCreated;
-			if (options.createdSequence !== undefined) {
-				created =
-					options.createdSequence[
-						Math.min(createdReads - 1, options.createdSequence.length - 1)
-					];
-			}
-			return { stdout: created === null ? "" : `${created}\n`, stderr: "", code: 0 };
-		}
-
 		if (file === "ps" || file === "powershell.exe") {
 			if (options.runThrows !== undefined) throw new Error(options.runThrows);
 			identityReads += 1;
@@ -80,7 +68,9 @@ function harness(options: {
 			}
 			const created =
 				options.createdSequence === undefined
-					? (options.currentCreated ?? "start-1")
+					? options.currentCreated === undefined
+						? FIRST_START
+						: options.currentCreated
 					: (options.createdSequence[
 							Math.min(identityReads - 1, options.createdSequence.length - 1)
 						] ?? "");
@@ -94,7 +84,11 @@ function harness(options: {
 					code: 0,
 				};
 			}
-			return { stdout: command === null ? "" : `${command}\n`, stderr: "", code: 0 };
+			if (command === null) return { stdout: "", stderr: "", code: 1 };
+			const stdout = args.includes("lstart=,args=")
+				? `${created ?? ""} ${command}\n`
+				: `${command}\n`;
+			return { stdout, stderr: "", code: 0 };
 		}
 		if (file === "taskkill") realSignalCount += 1;
 		return { stdout: "", stderr: "", code: 0 };
@@ -102,6 +96,7 @@ function harness(options: {
 
 	const deps: KillDeps = {
 		run,
+		canSignal: async () => true,
 		sendSignal: (pid, signal) => {
 			if (signal === 0) {
 				// 存活探测: 抛 ESRCH 形态的错误表示进程已消失; probeThrows 模拟探测本身失败。
@@ -146,7 +141,7 @@ describe("killProcesses 的 PID 复用校验", () => {
 	});
 
 	it("命令行相同但创建标识不同时不发出任何信号", async () => {
-		const h = harness({ currentCreated: "start-2" });
+		const h = harness({ currentCreated: SECOND_START });
 		const [report] = await killProcesses([target()], h.deps);
 
 		expect(report.outcome).toBe("skipped-changed");
@@ -185,7 +180,7 @@ describe("killProcesses 的 PID 复用校验", () => {
 
 	it("升级 SIGKILL 前创建标识变化时不再强杀", async () => {
 		const h = harness({
-			createdSequence: ["start-1", "start-2"],
+			createdSequence: [FIRST_START, SECOND_START],
 			dieAfter: Number.POSITIVE_INFINITY,
 		});
 		const [report] = await killProcesses([target()], h.deps);
@@ -273,6 +268,15 @@ describe("killProcesses 的升级策略", () => {
 });
 
 describe("killProcesses 在 Windows 上", () => {
+	it("已有进程的 CommandLine 或创建标识缺失时报失败", async () => {
+		for (const options of [{ currentCommand: "" }, { currentCreated: null }]) {
+			const h = harness({ platform: "win32", ...options });
+			const [report] = await killProcesses([target()], h.deps);
+			expect(report.outcome).toBe("failed");
+			expect(h.commands.some(call => call.file === "taskkill")).toBe(false);
+		}
+	});
+
 	it("先 taskkill 再 taskkill /F, 且不加 /T", async () => {
 		const h = harness({ dieAfter: 2, platform: "win32" });
 		const [report] = await killProcesses([target()], h.deps);
@@ -295,6 +299,18 @@ describe("killProcesses 在 Windows 上", () => {
 });
 
 describe("killProcesses 批量", () => {
+	it("保护未知或目标受保护时阻止首次信号和升级", async () => {
+		const h = harness({ dieAfter: Infinity });
+		h.deps.canSignal = async (_target, stage) => stage === "terminate";
+		const [afterTerm] = await killProcesses([target()], h.deps);
+		expect(afterTerm.outcome).toBe("failed");
+		expect(h.signals.map(signal => signal.signal)).toEqual(["SIGTERM"]);
+		h.deps.canSignal = async () => false;
+		const [blocked] = await killProcesses([target()], h.deps);
+		expect(blocked.outcome).toBe("failed");
+		expect(h.signals).toHaveLength(1);
+	});
+
 	it("逐项返回结果, 一项失败不影响其余", async () => {
 		const h = harness({ dieAfter: 1 });
 		const reports = await killProcesses(

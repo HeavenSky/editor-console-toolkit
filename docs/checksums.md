@@ -28,13 +28,9 @@ Restore returns to the state before this extension's first fix, not to a factory
 
 ## When the installation is not writable
 
-On Windows and Linux the installation folder is usually writable only by an administrator, and the extension never elevates privileges. Instead it saves the fixed `product.json` in your temporary folder and shows the command that finishes the job, with a Copy command button:
+When the installation requires administrator access, select **Copy command**. On Windows, paste it into PowerShell opened as administrator. On macOS and Linux, paste it into Bash or Zsh, where the command uses `sudo`.
 
-```sh
-sudo cp "…/product.json" "…/product.json.ect-orig.1.132.0" && sudo cp "/tmp/editor-console-toolkit/product.json" "…/product.json"
-```
-
-Run it in a terminal with administrator rights, then quit and restart the editor. On Windows the command uses `copy /Y` and must run in an elevated terminal.
+The command checks that the installation and pending file still match this operation before replacing `product.json`. If it reports that a file changed, run Fix Checksums or Restore Checksums again to generate a fresh command. Once it succeeds, fully quit and reopen the editor.
 
 ## Check which editors are supported
 

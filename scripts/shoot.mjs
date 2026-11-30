@@ -39,42 +39,49 @@ http.createServer((_, res) => res.end('ok')).listen(port, '127.0.0.1');
 `;
 
 const servers = [];
-const h = await launch({
-	repo: REPO,
-	id: "ect",
-	port: 9334,
-	setup(ws) {
-		fs.mkdirSync(path.join(ws, "src"), { recursive: true });
-		fs.writeFileSync(path.join(ws, "src/app.ts"), APP_TS);
-		fs.writeFileSync(
-			path.join(ws, "src/io.ts"),
-			"export const readFile = async (p: string) => p;\n"
-		);
-		for (const [dir, port] of [
-			["apps/web", 5173],
-			["apps/api", 3000],
-		]) {
-			fs.mkdirSync(path.join(ws, dir), { recursive: true });
-			fs.writeFileSync(path.join(ws, dir, "server.mjs"), SERVER);
-			servers.push(
-				spawn(process.execPath, ["server.mjs", String(port)], {
-					cwd: path.join(ws, dir),
-					stdio: "ignore",
-				})
-			);
-		}
-		fs.writeFileSync(
-			path.join(ws, "package.json"),
-			'{ "name": "toolkit-demo", "private": true }\n'
-		);
-		gitInit(ws);
-	},
-	// 确认框用自绘样式, 原生对话框截不进窗口画面
-	settings: { "editorConsoleToolkit.ports.refreshInterval": 0, "window.dialogStyle": "custom" },
-});
-const { page } = h;
-
+const stopServers = () => {
+	for (const server of servers) server.kill();
+};
+process.once("exit", stopServers);
+let h;
 try {
+	h = await launch({
+		repo: REPO,
+		id: "ect",
+		setup(ws) {
+			fs.mkdirSync(path.join(ws, "src"), { recursive: true });
+			fs.writeFileSync(path.join(ws, "src/app.ts"), APP_TS);
+			fs.writeFileSync(
+				path.join(ws, "src/io.ts"),
+				"export const readFile = async (p: string) => p;\n"
+			);
+			for (const [dir, port] of [
+				["apps/web", 5173],
+				["apps/api", 3000],
+			]) {
+				fs.mkdirSync(path.join(ws, dir), { recursive: true });
+				fs.writeFileSync(path.join(ws, dir, "server.mjs"), SERVER);
+				servers.push(
+					spawn(process.execPath, ["server.mjs", String(port)], {
+						cwd: path.join(ws, dir),
+						stdio: "ignore",
+					})
+				);
+			}
+			fs.writeFileSync(
+				path.join(ws, "package.json"),
+				'{ "name": "toolkit-demo", "private": true }\n'
+			);
+			gitInit(ws);
+		},
+		// 确认框用自绘样式, 原生对话框截不进窗口画面
+		settings: {
+			"editorConsoleToolkit.ports.refreshInterval": 0,
+			"window.dialogStyle": "custom",
+		},
+	});
+	const { page } = h;
+
 	if (h.want("console-log")) {
 		await h.openFile("app.ts");
 		// 光标放在变量上按 Alt+L 插入日志; 从下往上插, 前面的行号不受影响. 第二处光标在 name 上, 演示属性链 user.profile.name
@@ -136,6 +143,10 @@ try {
 		await h.escape();
 	}
 } finally {
-	await h.close();
-	for (const s of servers) s.kill();
+	try {
+		await h?.close();
+	} finally {
+		process.removeListener("exit", stopServers);
+		stopServers();
+	}
 }

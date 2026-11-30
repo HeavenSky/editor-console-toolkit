@@ -26,5 +26,9 @@ export interface LanguageAdapter {
 		target: ExpressionTarget
 	): InsertionAnchor | Unsupported;
 	renderLog(input: RenderLogInput): RenderedLog;
+	managedLog(
+		snapshot: DocumentSnapshot,
+		line: number
+	): { offset: number; commented: number | null } | null;
 	markerPattern(): RegExp;
 }

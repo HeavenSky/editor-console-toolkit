@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { classifyBrace, delimiterSpan, isContinuation, scanDocument } from "../src/core/lexer";
-import type { LexConfig } from "../src/core/lexer";
+import type { DelimiterStack, LexConfig } from "../src/core/lexer";
 
 import { snap } from "./helpers";
 
@@ -22,6 +22,12 @@ const LUA: LexConfig = {
 /** 第 index 行的入口状态。 */
 const stateAt = (text: string, index: number, config: LexConfig = JS) =>
 	scanDocument(snap(text), config)[index];
+
+function kinds(stack: DelimiterStack | null): string[] {
+	const result: string[] = [];
+	for (let node = stack; node; node = node.parent) result.push(node.kind);
+	return result.reverse();
+}
 
 describe("classifyBrace", () => {
 	it("头部收尾括号, 箭头函数与关键字之后是块", () => {
@@ -146,31 +152,26 @@ describe("scanDocument", () => {
 	it("未闭合的括号留在栈上, 并记录种类与位置", () => {
 		const text = "send(\n  payload,\n  headers\n);\n";
 		const state = stateAt(text, 1);
-		expect(state.stack).toHaveLength(1);
-		expect(state.stack[0].kind).toBe("paren");
-		expect(state.stack[0].line).toBe(0);
+		expect(kinds(state.stack)).toEqual(["paren"]);
+		expect(state.stack?.line).toBe(0);
 	});
 
 	it("区分块花括号与字面量花括号", () => {
 		const block = stateAt("function f(a) {\n  return a;\n}\n", 1);
-		expect(block.stack.map(item => item.kind)).toEqual(["brace-block"]);
+		expect(kinds(block.stack)).toEqual(["brace-block"]);
 
 		const literal = stateAt("const o = {\n  name: 1,\n};\n", 1);
-		expect(literal.stack.map(item => item.kind)).toEqual(["brace-literal"]);
+		expect(kinds(literal.stack)).toEqual(["brace-literal"]);
 	});
 
 	it("花括号独占一行时回看上一行判定种类 (Allman 风格)", () => {
 		const state = stateAt("if (ready)\n{\n  run();\n}\n", 2);
-		expect(state.stack.map(item => item.kind)).toEqual(["brace-block"]);
+		expect(kinds(state.stack)).toEqual(["brace-block"]);
 	});
 
 	it("嵌套时栈按顺序保留", () => {
 		const state = stateAt("function f() {\n  send({\n    a: 1,\n  });\n}\n", 2);
-		expect(state.stack.map(item => item.kind)).toEqual([
-			"brace-block",
-			"paren",
-			"brace-literal",
-		]);
+		expect(kinds(state.stack)).toEqual(["brace-block", "paren", "brace-literal"]);
 	});
 
 	it("跨行模板字符串在行入口仍是未闭合状态", () => {
@@ -187,7 +188,7 @@ describe("scanDocument", () => {
 
 	it("字符串里的花括号与注释符不影响状态", () => {
 		const state = stateAt('const s = "{ // not code";\nnext();\n', 1);
-		expect(state.stack).toEqual([]);
+		expect(state.stack).toBeNull();
 		expect(state.openQuote).toBeNull();
 	});
 
@@ -209,6 +210,14 @@ describe("scanDocument", () => {
 
 	it("多余的闭符不会让栈变成负深度", () => {
 		const state = stateAt("}\n}\nnext();\n", 2);
-		expect(state.stack).toEqual([]);
+		expect(state.stack).toBeNull();
+	});
+
+	it("深层嵌套的相邻行共享栈节点", () => {
+		const depth = 12000;
+		const states = scanDocument(snap("f(\n".repeat(depth) + ")\n".repeat(depth)), JS);
+		expect(states[depth].stack?.parent).toBe(states[depth - 1].stack);
+		expect(states[depth + 1].stack).toBe(states[depth - 1].stack);
+		expect(states.at(-1)?.stack).toBeNull();
 	});
 });

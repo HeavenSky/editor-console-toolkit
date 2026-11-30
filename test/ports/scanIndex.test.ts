@@ -72,7 +72,7 @@ describe("aggregate", () => {
 describe("scanPorts", () => {
 	const darwinResponses = [
 		{
-			match: (file: string, args: string[]) => file === "lsof" && args.includes("-FpcnLRP"),
+			match: (file: string, args: string[]) => file === "lsof" && args.includes("-FpcnLRPt"),
 			stdout: fixture("darwin-lsof.txt"),
 		},
 		{ match: (file: string) => file === "ps", stdout: fixture("darwin-ps.txt") },
@@ -102,5 +102,15 @@ describe("scanPorts", () => {
 		const result = await scanPorts({ includeUdp: false }, run, "darwin");
 		expect(result.entries).toEqual([]);
 		expect(result.error).toContain("lsof: command not found");
+	});
+
+	it("lsof 非零退出的部分输出不能变成进程列表", async () => {
+		const result = await scanPorts(
+			{ includeUdp: false },
+			async () => ({ stdout: fixture("darwin-lsof.txt"), stderr: "", code: 1 }),
+			"darwin"
+		);
+		expect(result.entries).toEqual([]);
+		expect(result.error).toContain("lsof: exit 1");
 	});
 });

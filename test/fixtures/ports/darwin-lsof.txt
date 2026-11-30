@@ -3,9 +3,11 @@ R1
 crapportd
 Lsky
 f10
+tIPv4
 PTCP
 n*:58010
 f11
+tIPv6
 PTCP
 n*:58010
 p430

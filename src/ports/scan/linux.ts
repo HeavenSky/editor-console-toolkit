@@ -1,6 +1,8 @@
+import { readlink } from "node:fs/promises";
 import type { Listener, ProcessEntry, RunCommand, ScanOptions } from "../types";
 import { mergeListeners, parseEndpoint } from "./address";
-import { parsePsIdentities } from "./identity";
+import { runChecked } from "./exec";
+import { readLinuxStart } from "./identity";
 
 /**
  * Linux 采集: `ss` 优先, 失败回退 `netstat`。
@@ -14,18 +16,12 @@ import { parsePsIdentities } from "./identity";
  * 用户至少应当知道端口被占用了, 即使归属不明。
  */
 const PID_CHUNK = 256;
+const CWD_CONCURRENCY = 16;
 
 interface RawListener {
 	listener: Listener;
 	pid: number | null;
 	name: string;
-}
-
-/** 从 `users:(("nginx",pid=1234,fd=6))` 里取第一个进程的名字与 pid。 */
-function parseUsers(text: string): { pid: number | null; name: string } {
-	const pid = /pid=(\d+)/.exec(text);
-	const name = /\("([^"]+)"/.exec(text);
-	return { pid: pid ? Number(pid[1]) : null, name: name ? name[1] : "" };
 }
 
 /**
@@ -45,7 +41,10 @@ export function parseSs(stdout: string, protocol: "TCP" | "UDP"): RawListener[] 
 		if (!endpoint) continue;
 
 		const users = columns.slice(5).join(" ");
-		results.push({ listener: { protocol, ...endpoint }, ...parseUsers(users) });
+		const listener = { protocol, ...endpoint };
+		const owners = [...users.matchAll(/\("((?:\\.|[^"\\])*)",pid=(\d+),fd=\d+/g)];
+		if (owners.length === 0) results.push({ listener, pid: null, name: "" });
+		for (const [, name, pid] of owners) results.push({ listener, pid: Number(pid), name });
 	}
 
 	return results;
@@ -119,18 +118,26 @@ function chunk<T>(items: T[], size: number): T[][] {
 async function collect(run: RunCommand, protocol: "TCP" | "UDP"): Promise<RawListener[]> {
 	const ssFlag = protocol === "TCP" ? "-tlnpH" : "-ulnpH";
 	try {
-		const { stdout } = await run("ss", [ssFlag]);
+		const { stdout } = await runChecked(run, "ss", [ssFlag]);
 		return parseSs(stdout, protocol);
 	} catch {
 		const netstatFlag = protocol === "TCP" ? "-tlnp" : "-ulnp";
-		const { stdout } = await run("netstat", [netstatFlag]);
+		const { stdout } = await runChecked(run, "netstat", [netstatFlag]);
 		return parseNetstat(stdout, protocol);
 	}
 }
 
-export async function scanLinux(run: RunCommand, options: ScanOptions): Promise<ProcessEntry[]> {
-	const raw = await collect(run, "TCP");
-	if (options.includeUdp) raw.push(...(await collect(run, "UDP")));
+export async function scanLinux(
+	run: RunCommand,
+	options: ScanOptions,
+	readCwd: (path: string) => Promise<string> = readlink,
+	readStart: (pid: number) => Promise<string | null> = readLinuxStart
+): Promise<ProcessEntry[]> {
+	const collectEndpoints = async (): Promise<RawListener[]> => {
+		const tcp = await collect(run, "TCP");
+		return options.includeUdp ? [...tcp, ...(await collect(run, "UDP"))] : tcp;
+	};
+	let raw = await collectEndpoints();
 	if (raw.length === 0) return [];
 
 	const pids = [
@@ -139,36 +146,58 @@ export async function scanLinux(run: RunCommand, options: ScanOptions): Promise<
 	const details = new Map<number, PsDetail>();
 	const identities = new Map<number, string>();
 	const cwds = new Map<number, string>();
+	const startOf = async (pid: number): Promise<string | null> => {
+		try {
+			return await readStart(pid);
+		} catch {
+			return null;
+		}
+	};
 
 	for (const group of chunk(pids, PID_CHUNK)) {
-		const ps = await run("ps", [
-			"-ww",
-			"-o",
-			"pid=,ppid=,user=,etime=,args=",
-			"-p",
-			group.join(","),
-		]);
+		for (const batch of chunk(group, CWD_CONCURRENCY)) {
+			await Promise.all(
+				batch.map(async pid => {
+					const created = await startOf(pid);
+					if (created !== null) identities.set(pid, created);
+				})
+			);
+		}
+		const ps = await runChecked(
+			run,
+			"ps",
+			["-ww", "-o", "pid=,ppid=,user=,etime=,args=", "-p", group.join(",")],
+			true
+		);
 		for (const [pid, detail] of parsePsDetails(ps.stdout)) details.set(pid, detail);
 
-		const identitiesOutput = await run("ps", [
-			"-ww",
-			"-o",
-			"pid=,lstart=",
-			"-p",
-			group.join(","),
-		]);
-		for (const [pid, identity] of parsePsIdentities(identitiesOutput.stdout))
-			identities.set(pid, identity);
-
-		// `readlink` 走同一个子进程接缝, 所以 src/ 里不需要 node:fs。
-		for (const pid of group) {
-			try {
-				const { stdout } = await run("readlink", ["-f", `/proc/${pid}/cwd`]);
-				const path = stdout.trim();
-				if (path !== "") cwds.set(pid, path);
-			} catch {
-				// 进程已退出或无权限读取, 工作目录留空即可, 不影响其余字段。
-			}
+		for (const batch of chunk(group, CWD_CONCURRENCY)) {
+			await Promise.all(
+				batch.map(async pid => {
+					try {
+						const path = await readCwd(`/proc/${pid}/cwd`);
+						if (path.startsWith("/") && !path.endsWith(" (deleted)"))
+							cwds.set(pid, path);
+					} catch {
+						// 进程退出或无读取权限时保留其余字段。
+					}
+				})
+			);
+		}
+	}
+	// 只有在两次创建标识之间观察到的端点才能归属到该进程实例。
+	if (identities.size) {
+		raw = await collectEndpoints();
+		for (const batch of chunk([...identities.keys()], CWD_CONCURRENCY)) {
+			await Promise.all(
+				batch.map(async pid => {
+					if ((await startOf(pid)) !== identities.get(pid)) {
+						identities.delete(pid);
+						details.delete(pid);
+						cwds.delete(pid);
+					}
+				})
+			);
 		}
 	}
 
@@ -208,7 +237,7 @@ export async function scanLinux(run: RunCommand, options: ScanOptions): Promise<
 			user: detail?.user ?? "",
 			name: item.name,
 			command: detail?.command ?? item.name,
-			created: identities.get(item.pid) ?? null,
+			created: detail?.command ? (identities.get(item.pid) ?? null) : null,
 			cwd: cwds.get(item.pid) ?? null,
 			etime: detail?.etime ?? "",
 			listeners: [item.listener],

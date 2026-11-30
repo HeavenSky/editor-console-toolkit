@@ -20,26 +20,17 @@ export function parseEndpoint(raw: string): { address: string; port: number } | 
 	return { address, port };
 }
 
-/**
- * 合并同一进程内重复的监听项。
- *
- * IPv4 与 IPv6 会各占一行 (`lsof` 下同一个端口出现两次), 对用户是同一件事, 因此按
- * `protocol + port` 合并; 地址取第一个非通配地址, 没有则保留通配地址。
- */
+export function listenerKey(listener: Listener): string {
+	return `${listener.protocol}:${listener.port}:${listener.address}`;
+}
+
+/** 按协议、端口与绑定地址去重。 */
 export function mergeListeners(listeners: Listener[]): Listener[] {
 	const byKey = new Map<string, Listener>();
 
 	for (const listener of listeners) {
-		const key = `${listener.protocol}:${listener.port}`;
-		const existing = byKey.get(key);
-		if (!existing) {
-			byKey.set(key, { ...listener });
-			continue;
-		}
-		const wildcard = (address: string) => address === "0.0.0.0" || address === "::";
-		if (wildcard(existing.address) && !wildcard(listener.address)) {
-			existing.address = listener.address;
-		}
+		const key = listenerKey(listener);
+		if (!byKey.has(key)) byKey.set(key, { ...listener });
 	}
 
 	return [...byKey.values()].sort(
