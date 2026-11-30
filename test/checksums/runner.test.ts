@@ -106,7 +106,12 @@ function fake(
 			dirs.add(path);
 			return path;
 		},
-		privateStagingDir: parent => fs.temporaryDir(parent, "editor-console-toolkit-"),
+		stageFile: (parent, bytes) => {
+			const directory = fs.temporaryDir(parent, "editor-console-toolkit-");
+			const path = `${directory}/product.json`;
+			fs.writeBytes(path, bytes, 0o600);
+			return { path, ownerSid: "S-1-5-21-1-2-3-1001" };
+		},
 	};
 
 	return { fs, files, dirs };

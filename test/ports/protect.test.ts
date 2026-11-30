@@ -84,17 +84,36 @@ describe("collectAncestors", () => {
 		expect(calls.length).toBeLessThanOrEqual(16);
 	});
 
-	it("Windows 走 PowerShell 而不是 ps", async () => {
-		const seen: string[] = [];
+	it("Windows 用一次快照追踪仍存活的祖先, 排除复用的父 PID", async () => {
 		const run: RunCommand = async (file, args) => {
-			seen.push(file);
+			expect(file).toBe("powershell.exe");
+			expect(args.join(" ")).toContain("CreationDate");
 			return {
-				stdout: args.join(" ").includes("ProcessId=7") ? "0" : "",
+				stdout: JSON.stringify([
+					{ pid: 7, parent: 8, created: "300" },
+					{ pid: 8, parent: 9, created: "200" },
+					{ pid: 9, parent: 0, created: "400" },
+				]),
 				stderr: "",
 				code: 0,
 			};
 		};
-		await collectAncestors(7, run, "win32");
-		expect(seen).toEqual(["powershell.exe"]);
+		expect(await collectAncestors(7, run, "win32")).toEqual({
+			pids: new Set([7, 8]),
+			complete: true,
+		});
+	});
+
+	it("Windows 缺少宿主身份时保护链不可用, 成功快照允许已知退出的父级", async () => {
+		const run =
+			(stdout: string): RunCommand =>
+			async () => ({ stdout, stderr: "", code: 0 });
+		expect(await collectAncestors(7, run("[]"), "win32")).toEqual({
+			pids: new Set([7]),
+			complete: false,
+		});
+		expect(
+			await collectAncestors(7, run('{"pid":7,"parent":8,"created":"300"}'), "win32")
+		).toEqual({ pids: new Set([7]), complete: true });
 	});
 });

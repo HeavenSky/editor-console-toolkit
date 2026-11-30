@@ -24,9 +24,11 @@ const fake = vi.hoisted(() => {
 		env: { uiKind: 1, remoteName: undefined as string | undefined },
 		config: { includeUdp: false, workspaceValue: undefined as boolean | undefined },
 		scan: vi.fn(),
+		nativeAvailable: vi.fn(),
 		protect: vi.fn(),
 		createTreeView: vi.fn(() => tree),
 		registerCommand: vi.fn((_name: string, _command: () => unknown) => ({ dispose: vi.fn() })),
+		executeCommand: vi.fn(),
 		update: vi.fn(),
 	};
 });
@@ -48,7 +50,7 @@ vi.mock("vscode", () => ({
 	ThemeIcon: class {},
 	l10n: { t: (message: string) => message },
 	window: { createTreeView: fake.createTreeView },
-	commands: { registerCommand: fake.registerCommand },
+	commands: { registerCommand: fake.registerCommand, executeCommand: fake.executeCommand },
 	workspace: {
 		getConfiguration: () => ({
 			get: (key: string, fallback: unknown) =>
@@ -67,6 +69,10 @@ vi.mock("vscode", () => ({
 	ConfigurationTarget: { Global: 1, Workspace: 2 },
 }));
 vi.mock("../../src/ports/protect", () => ({ collectAncestors: fake.protect }));
+vi.mock("../../src/ports/nativeHandle", () => ({
+	nativeTerminationAvailable: fake.nativeAvailable,
+	openNativeProcess: vi.fn(),
+}));
 vi.mock("../../src/ports/scan/index", () => ({ scanPorts: fake.scan }));
 
 import { registerPortCommands } from "../../src/ports/commands";
@@ -103,11 +109,30 @@ beforeEach(() => {
 	fake.env.remoteName = undefined;
 	fake.config.includeUdp = false;
 	fake.config.workspaceValue = undefined;
+	fake.nativeAvailable.mockReset().mockResolvedValue(true);
 	fake.scan.mockReset().mockResolvedValue(good);
 	fake.protect.mockReset().mockResolvedValue({ complete: true, pids: new Set([process.pid]) });
 });
 
 describe("端口视图入口", () => {
+	it("原生句柄不可用的环境仍采集端口并隐藏终止操作", async () => {
+		fake.nativeAvailable.mockResolvedValue(false);
+		const view = createPortsView(context());
+		try {
+			openView();
+			await vi.waitFor(() => expect(fake.scan).toHaveBeenCalledOnce());
+			expect(view.supportsTermination()).toBe(false);
+			expect(view.canTerminate()).toBe(false);
+			expect(fake.executeCommand).not.toHaveBeenCalledWith(
+				"setContext",
+				"editorConsoleToolkit.ports.canTerminate",
+				true
+			);
+		} finally {
+			view.dispose();
+		}
+	});
+
 	it("只在本机桌面视图可见时开始自动采集", async () => {
 		const view = createPortsView(context());
 		try {

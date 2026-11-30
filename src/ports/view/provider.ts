@@ -4,11 +4,11 @@ import * as vscode from "vscode";
 
 import { CONFIG_DEFAULTS } from "../../config-defaults.generated";
 import { annotateKillability, summarizeFilter } from "../filter";
+import { matchesListeners, matchesTarget, type KillTarget } from "../kill";
+import { nativeTerminationAvailable } from "../nativeHandle";
 import { collectAncestors } from "../protect";
-import { listenerKey } from "../scan/address";
 import { runCommand } from "../scan/exec";
 import { scanPorts } from "../scan/index";
-import type { KillTarget } from "../kill";
 import type { ProcessEntry } from "../types";
 import {
 	CONTEXT_DETAIL,
@@ -24,6 +24,7 @@ export interface PortsView extends vscode.Disposable {
 	setSearch(search: string): void;
 	getSearch(): string;
 	getCheckedTargets(): KillTarget[];
+	supportsTermination(): boolean;
 	canTerminate(): boolean;
 	isCurrentTarget(target: KillTarget): boolean;
 	clearChecked(): void;
@@ -32,6 +33,7 @@ export interface PortsView extends vscode.Disposable {
 }
 
 export const CONFIG_SECTION = "editorConsoleToolkit.ports";
+const TERMINATION_CONTEXT = "editorConsoleToolkit.ports.canTerminate";
 
 export function portsAvailable(): boolean {
 	return vscode.env.uiKind === vscode.UIKind.Desktop && vscode.env.remoteName === undefined;
@@ -46,19 +48,6 @@ export function targetFor(entry: ProcessEntry | undefined): KillTarget | undefin
 		name: entry.name,
 		listeners: entry.listeners,
 	};
-}
-
-export function matchesTarget(entry: ProcessEntry, target: KillTarget): boolean {
-	return (
-		entry.pid === target.pid &&
-		entry.created === target.expectedCreated &&
-		entry.command === target.expectedCommand
-	);
-}
-
-export function matchesListeners(entry: ProcessEntry, target: KillTarget): boolean {
-	const keys = new Set(entry.listeners.map(listenerKey));
-	return target.listeners.some(listener => keys.has(listenerKey(listener)));
 }
 
 function readConfig() {
@@ -101,6 +90,8 @@ export function createPortsView(context: vscode.ExtensionContext): PortsView {
 	let queued = false;
 	let disposed = false;
 	let ready = false;
+	let supportsTermination = false;
+	let publishedTermination = false;
 	/**
 	 * 全部展开/收起没有现成 API: 编辑器按节点 id 记住展开态, 所以换一代 id 让它丢掉旧状态,
 	 * 改用这里给的初始折叠态。同一代内 id 按 PID 保持稳定, 轮询刷新不会打乱用户手动展开的行。
@@ -182,7 +173,21 @@ export function createPortsView(context: vscode.ExtensionContext): PortsView {
 	});
 
 	function canTerminate(): boolean {
-		return portsAvailable() && ready && protection.complete && !scanError && !disposed;
+		return (
+			portsAvailable() &&
+			supportsTermination &&
+			ready &&
+			protection.complete &&
+			!scanError &&
+			!disposed
+		);
+	}
+
+	function updateTerminationContext(): void {
+		const enabled = canTerminate();
+		if (publishedTermination === enabled) return;
+		publishedTermination = enabled;
+		void vscode.commands.executeCommand("setContext", TERMINATION_CONTEXT, enabled);
 	}
 
 	function isCurrentTarget(target: KillTarget): boolean {
@@ -202,21 +207,25 @@ export function createPortsView(context: vscode.ExtensionContext): PortsView {
 			do {
 				queued = false;
 				const includeUdp = readConfig().includeUdp;
-				const [result, currentProtection] = await Promise.all([
+				const [result, currentProtection, supported] = await Promise.all([
 					scanPorts({ includeUdp }),
 					collectAncestors(process.pid, runCommand),
+					nativeTerminationAvailable(),
 				]);
 				if (disposed) return;
 				if (includeUdp !== readConfig().includeUdp) continue;
 				scanError = result.error;
 				ready = scanError === undefined;
 				protection = currentProtection;
+				supportsTermination = supported;
+				updateTerminationContext();
 				if (ready) {
 					entries = annotateKillability(
 						result.entries,
 						protection.pids,
 						currentUser,
-						protection.complete
+						protection.complete,
+						supportsTermination
 					);
 					const byPid = new Map(entries.map(entry => [entry.pid, entry]));
 					for (const [pid, target] of checked) {
@@ -280,6 +289,7 @@ export function createPortsView(context: vscode.ExtensionContext): PortsView {
 			restartTimer();
 			if (event.affectsConfiguration(`${CONFIG_SECTION}.includeUdp`)) {
 				ready = false;
+				updateTerminationContext();
 				if (view.visible) void scan(true);
 			}
 			changeEmitter.fire();
@@ -299,6 +309,7 @@ export function createPortsView(context: vscode.ExtensionContext): PortsView {
 		},
 		getSearch: () => search,
 		getCheckedTargets: () => [...checked.values()].filter(isCurrentTarget),
+		supportsTermination: () => supportsTermination,
 		canTerminate,
 		isCurrentTarget,
 		clearChecked: () => {
@@ -317,6 +328,7 @@ export function createPortsView(context: vscode.ExtensionContext): PortsView {
 		},
 		dispose: () => {
 			disposed = true;
+			updateTerminationContext();
 			if (timer !== undefined) clearInterval(timer);
 			timer = undefined;
 			checked.clear();

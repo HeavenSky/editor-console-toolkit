@@ -124,20 +124,22 @@ export function sortEntries(entries: ProcessEntry[]): ProcessEntry[] {
 /**
  * 标注可终止性。
  *
- * 三个原因互斥且有优先级: 拿不到 PID 就无从终止; 受保护的祖先进程绝不可终止 (优先于
+ * 受保护的祖先进程绝不可终止 (优先于
  * "其他用户", 因为编辑器可能以另一个用户身份运行); 其他用户的进程需要提权, 扩展做不到。
  */
 export function annotateKillability(
 	entries: ProcessEntry[],
 	protectedPids: ReadonlySet<number>,
 	currentUser: string,
-	protectionComplete = true
+	protectionComplete = true,
+	canTerminate = true
 ): ProcessEntry[] {
 	return entries.map(entry => {
 		let blockedReason: BlockedReason | undefined;
 
 		if (entry.pid === null) blockedReason = "unknown-pid";
 		else if (protectedPids.has(entry.pid)) blockedReason = "protected-ancestor";
+		else if (!canTerminate) blockedReason = "termination-unavailable";
 		else if (!protectionComplete || !entry.created || !entry.command)
 			blockedReason = "identity-unavailable";
 		else if (currentUser !== "" && entry.user !== "" && entry.user !== currentUser) {

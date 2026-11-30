@@ -16,10 +16,11 @@ export interface Listener {
 /** 进程归属; `workspace` 表示其工作目录落在当前打开的某个 workspace folder 之下。 */
 export type Origin = "workspace" | "other" | "system";
 
-/** 不可终止的原因; 三者互斥, 优先级见 `annotateKillability`。 */
+/** 不可终止的原因, 优先级见 `annotateKillability`。 */
 export type BlockedReason =
 	| "unknown-pid"
 	| "protected-ancestor"
+	| "termination-unavailable"
 	| "identity-unavailable"
 	| "other-user";
 
@@ -63,6 +64,3 @@ export type RunCommand = (
 	file: string,
 	args: string[]
 ) => Promise<{ stdout: string; stderr: string; code: number }>;
-
-/** 信号接缝; `signal` 为 0 时只探测存活, 不实际发信号。 */
-export type SendSignal = (pid: number, signal: NodeJS.Signals | 0) => void;

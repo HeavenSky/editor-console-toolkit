@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { backupName, computeChecksum, planApply, staleBackups } from "./core";
 import { LOCK_NAME, manualCommand, PACKAGE_NAME, type ManualWrite } from "./manual";
-import type { Outcome, RunContext } from "./types";
+import type { Outcome, RunContext, StagedFile } from "./types";
 
 const PERMISSION_CODES = new Set(["EACCES", "EPERM", "EROFS"]);
 
@@ -61,19 +61,17 @@ function stageForManualRun(
 	packageDigest: string,
 	missing: number
 ): Outcome {
-	let directory: string | undefined;
-	let staged: string | undefined;
+	let staged: StagedFile | undefined;
 	try {
-		directory = ctx.fs.privateStagingDir(ctx.stagingDir);
-		staged = join(directory, "product.json");
-		ctx.fs.writeBytes(staged, bytes, 0o600);
+		staged = ctx.fs.stageFile(ctx.stagingDir, bytes);
 		return result("permission-denied", {
 			missing,
-			stagedPath: staged,
+			stagedPath: staged.path,
 			command: manualCommand(ctx.platform, {
 				root: install.root,
 				backupName: backupName(ctx.version),
-				staged,
+				staged: staged.path,
+				stageOwnerSid: staged.ownerSid,
 				operation,
 				packageDigest,
 				productDigest: digest(original),
@@ -81,13 +79,11 @@ function stageForManualRun(
 			}),
 		});
 	} catch (error) {
-		const abandoned = { staged, directory };
-		cleanup(() => {
-			if (abandoned.staged !== undefined) ctx.fs.remove(abandoned.staged);
-		});
-		cleanup(() => {
-			if (abandoned.directory !== undefined) ctx.fs.removeDir(abandoned.directory);
-		});
+		const path = staged?.path;
+		if (path !== undefined) {
+			cleanup(() => ctx.fs.remove(path));
+			cleanup(() => ctx.fs.removeDir(dirname(path)));
+		}
 		return failure("write-failed", error, missing);
 	}
 }

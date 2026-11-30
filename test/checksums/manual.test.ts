@@ -23,6 +23,7 @@ describe("管理员校验和命令", () => {
 			root: "C:\\Editor [QA] ’ $ 目录",
 			backupName: "backup",
 			staged: "C:\\Users\\O'Brien\\stage",
+			stageOwnerSid: "S-1-5-21-1-2-3-1001",
 			operation: "apply" as const,
 			productDigest: digest("old"),
 			packageDigest: digest("version"),
@@ -34,6 +35,13 @@ describe("管理员校验和命令", () => {
 		expect(JSON.parse(Buffer.from(encoded!, "base64").toString("utf8"))).toEqual(plan);
 		expect(command).toContain("Get-FileHash -LiteralPath");
 		expect(command).toContain("[IO.File]::Replace");
+		expect(command).toContain("Assert-StageAcl $p.staged $p.stageOwnerSid $false");
+		expect(command.indexOf("Assert-StageAcl $p.staged")).toBeLessThan(
+			command.indexOf("$source.CopyTo")
+		);
+		expect(() => manualCommand("win32", { ...plan, stageOwnerSid: undefined })).toThrow(
+			"owner"
+		);
 	});
 
 	it.skipIf(process.platform === "win32")(

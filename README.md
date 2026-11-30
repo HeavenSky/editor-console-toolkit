@@ -34,7 +34,7 @@ Run Console Toolkit: Toggle All Console Logs and every log the extension wrote i
 
 ## Stop the process that holds your port
 
-Find the process holding your port in the Port Toolkit view in the Activity Bar, tick the ones you want to stop, and terminate them in one go. The view lists one row per listening process, with its working directory and full command line; a `this workspace` marker tells you which of several `node` processes is yours. The editor's own processes cannot be ticked. See [Find and stop processes on your ports](./docs/ports.md).
+Find the process holding your port in the Activity Bar's Port Toolkit view. Each row shows its working directory and full command line, and `this workspace` helps you find processes from the open workspace. Supported Linux and Windows environments also let you select processes to stop. See [Find and stop processes on your ports](./docs/ports.md).
 
 ![Port Toolkit view filtered to the workspace, one row expanded](./media/screenshots/ports.png)
 

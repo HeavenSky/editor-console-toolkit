@@ -3,23 +3,18 @@ import * as vscode from "vscode";
 import { CONFIG_DEFAULTS } from "../config-defaults.generated";
 import {
 	killProcesses,
-	realSendSignal,
+	matchesListeners,
+	matchesTarget,
 	realWait,
 	summarizeOutcomes,
 	type KillTarget,
 } from "./kill";
+import { openNativeProcess } from "./nativeHandle";
 import { collectAncestors } from "./protect";
 import { runCommand } from "./scan/exec";
 import { scanPorts } from "./scan/index";
 import type { PortItem } from "./view/item";
-import {
-	CONFIG_SECTION,
-	matchesListeners,
-	matchesTarget,
-	portsAvailable,
-	targetFor,
-	type PortsView,
-} from "./view/provider";
+import { CONFIG_SECTION, portsAvailable, targetFor, type PortsView } from "./view/provider";
 
 /**
  * 端口相关命令的注册与交互。
@@ -70,7 +65,13 @@ async function confirm(targets: KillTarget[]): Promise<boolean> {
 
 	const answer = await vscode.window.showWarningMessage(
 		question,
-		{ modal: true },
+		{
+			modal: true,
+			detail:
+				process.platform === "win32"
+					? vscode.l10n.t("Windows stops the selected processes immediately.")
+					: undefined,
+		},
 		vscode.l10n.t("Terminate")
 	);
 	return answer !== undefined;
@@ -80,6 +81,12 @@ async function runKill(targets: KillTarget[], view: PortsView): Promise<void> {
 	if (!portsAvailable()) {
 		void vscode.window.showWarningMessage(
 			vscode.l10n.t("Port tools require a local desktop window.")
+		);
+		return;
+	}
+	if (!view.supportsTermination()) {
+		void vscode.window.showWarningMessage(
+			vscode.l10n.t("Port tools can only list processes in this environment.")
 		);
 		return;
 	}
@@ -96,34 +103,23 @@ async function runKill(targets: KillTarget[], view: PortsView): Promise<void> {
 	if (!(await confirm(targets))) return;
 
 	const reports = await killProcesses(targets, {
-		run: runCommand,
-		sendSignal: realSendSignal,
+		open: openNativeProcess,
 		wait: realWait,
 		platform: process.platform,
 		killTimeout: killTimeout(),
-		canSignal: async (target, stage) => {
-			if (!view.canTerminate() || (stage === "terminate" && !view.isCurrentTarget(target)))
-				return false;
-			if (stage === "terminate") {
-				const result = await scanPorts({
-					includeUdp: target.listeners.some(listener => listener.protocol === "UDP"),
-				});
-				if (
-					result.error ||
-					!result.entries.some(
-						entry => matchesTarget(entry, target) && matchesListeners(entry, target)
-					)
-				) {
-					return false;
-				}
-			}
+		verify: async target => {
+			if (!view.canTerminate()) return "unavailable";
 			const protection = await collectAncestors(process.pid, runCommand);
-			return (
-				view.canTerminate() &&
-				protection.complete &&
-				!protection.pids.has(target.pid) &&
-				(stage === "force" || view.isCurrentTarget(target))
-			);
+			if (!protection.complete || protection.pids.has(target.pid)) return "unavailable";
+			const result = await scanPorts({
+				includeUdp: target.listeners.some(listener => listener.protocol === "UDP"),
+			});
+			if (result.error || !view.canTerminate()) return "unavailable";
+			const entry = result.entries.find(candidate => candidate.pid === target.pid);
+			if (entry && (!entry.created || !entry.command)) return "unavailable";
+			return entry && matchesTarget(entry, target) && matchesListeners(entry, target)
+				? "valid"
+				: "changed";
 		},
 	});
 

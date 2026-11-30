@@ -30,6 +30,8 @@ Restore returns to the state before this extension's first fix, not to a factory
 
 When the installation requires administrator access, select **Copy command**. On Windows, paste it into PowerShell opened as administrator. On macOS and Linux, paste it into Bash or Zsh, where the command uses `sudo`.
 
+On Windows, your account manages the staged file in your local profile. The local Administrators group can read and traverse the staging folder and read the file. When Windows cannot verify those permissions, the extension reports an error and stops.
+
 The command checks that the installation and pending file still match this operation before replacing `product.json`. If it reports that a file changed, run Fix Checksums or Restore Checksums again to generate a fresh command. Once it succeeds, fully quit and reopen the editor.
 
 ## Check which editors are supported

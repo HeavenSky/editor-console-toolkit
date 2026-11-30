@@ -1,4 +1,5 @@
 import { runChecked } from "./scan/exec";
+import { parseJsonArray } from "./scan/win32";
 import type { RunCommand } from "./types";
 
 /**
@@ -15,8 +16,7 @@ const MAX_DEPTH = 16;
 /**
  * 解析父进程 ID。
  *
- * POSIX 的 `ps -o ppid=` 与 Windows 的 PowerShell 都只输出一个数字, 所以同一个解析函数
- * 通用: 取输出里的第一个整数。
+ * POSIX 的 `ps -o ppid=` 只输出一个数字。
  */
 export function parsePpid(stdout: string): number | null {
 	const match = /^(\d+)$/.exec(stdout.trim());
@@ -25,20 +25,52 @@ export function parsePpid(stdout: string): number | null {
 	return Number.isSafeInteger(ppid) ? ppid : null;
 }
 
-/** 查询单个进程的父进程; Windows 没有 `ps`, 走 PowerShell。 */
-function ppidCommand(pid: number, platform: NodeJS.Platform): [string, string[]] {
-	if (platform === "win32") {
-		return [
-			"powershell.exe",
-			[
-				"-NoProfile",
-				"-NonInteractive",
-				"-Command",
-				`$ErrorActionPreference = 'Stop'; (Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').ParentProcessId`,
-			],
-		];
+type Protection = { pids: ReadonlySet<number>; complete: boolean };
+
+const WINDOWS_PARENTS = [
+	"$ErrorActionPreference = 'Stop';",
+	"Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate | ForEach-Object {",
+	"$created = if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().Ticks.ToString([cultureinfo]::InvariantCulture) }",
+	"[pscustomobject]@{ pid = $_.ProcessId; parent = $_.ParentProcessId; created = $created }",
+	"} | ConvertTo-Json -Compress",
+].join("\n");
+
+async function collectWindowsAncestors(pid: number, run: RunCommand): Promise<Protection> {
+	const pids = new Set([pid]);
+	try {
+		const { stdout } = await runChecked(run, "powershell.exe", [
+			"-NoProfile",
+			"-NonInteractive",
+			"-Command",
+			WINDOWS_PARENTS,
+		]);
+		const rows = parseJsonArray<{ pid: number; parent: number; created: string | null }>(
+			stdout
+		);
+		const snapshot = new Map(rows.map(row => [row.pid, row]));
+		let current = snapshot.get(pid);
+		for (let depth = 0; depth < MAX_DEPTH && current; depth++) {
+			if (
+				typeof current.created !== "string" ||
+				!/^\d+$/.test(current.created) ||
+				!Number.isInteger(current.parent) ||
+				current.parent < 0 ||
+				pids.has(current.parent)
+			)
+				break;
+			if (current.parent === 0) return { pids, complete: true };
+			const parent = snapshot.get(current.parent);
+			if (!parent) return { pids, complete: true };
+			if (typeof parent.created !== "string" || !/^\d+$/.test(parent.created)) break;
+			// 父 PID 指向更晚创建的实例时, 旧父进程已退出。
+			if (BigInt(parent.created) > BigInt(current.created)) return { pids, complete: true };
+			pids.add(parent.pid);
+			current = parent;
+		}
+	} catch {
+		// 查询失败时保留已经识别的 PID, 暂停终止。
 	}
-	return ["ps", ["-o", "ppid=", "-p", String(pid)]];
+	return { pids, complete: false };
 }
 
 /**
@@ -50,22 +82,22 @@ export async function collectAncestors(
 	pid: number,
 	run: RunCommand,
 	platform: NodeJS.Platform = process.platform
-): Promise<{ pids: ReadonlySet<number>; complete: boolean }> {
+): Promise<Protection> {
+	if (platform === "win32") return collectWindowsAncestors(pid, run);
 	const pids = new Set<number>([pid]);
 	let current = pid;
 
 	for (let depth = 0; depth < MAX_DEPTH; depth += 1) {
 		let ppid: number | null;
 		try {
-			const [file, args] = ppidCommand(current, platform);
-			const { stdout } = await runChecked(run, file, args);
+			const { stdout } = await runChecked(run, "ps", ["-o", "ppid=", "-p", String(current)]);
 			ppid = parsePpid(stdout);
 		} catch {
 			return { pids, complete: false };
 		}
 
 		if (ppid === null || pids.has(ppid)) return { pids, complete: false };
-		if (ppid === 0 || (platform !== "win32" && ppid === 1)) return { pids, complete: true };
+		if (ppid === 0 || ppid === 1) return { pids, complete: true };
 		pids.add(ppid);
 		current = ppid;
 	}

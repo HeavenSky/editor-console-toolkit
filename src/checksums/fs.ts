@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { FsSeam } from "./types";
+import { createWindowsStage, STAGED_FILENAME } from "./windowsStage";
 
 /**
  * 本功能域唯一的磁盘出口。
@@ -53,7 +54,8 @@ export const realFs: FsSeam = {
 		rmdirSync(path);
 	},
 	temporaryDir: (parent, prefix) => mkdtempSync(join(realpathSync(parent), prefix)),
-	privateStagingDir: parent => {
+	stageFile: (parent, bytes) => {
+		if (process.platform === "win32") return createWindowsStage(bytes);
 		const root = realpathSync(parent);
 		const stat = lstatSync(root);
 		if (
@@ -64,7 +66,20 @@ export const realFs: FsSeam = {
 		) {
 			throw new Error("The temporary folder has unsafe ownership or permissions.");
 		}
-		return mkdtempSync(join(root, "editor-console-toolkit-"));
+		const directory = mkdtempSync(join(root, "editor-console-toolkit-"));
+		const path = join(directory, STAGED_FILENAME);
+		try {
+			writeFileSync(path, bytes, { flag: "wx", mode: 0o600 });
+			return { path };
+		} catch (error) {
+			try {
+				if (existsSync(path)) unlinkSync(path);
+				rmdirSync(directory);
+			} catch {
+				// 只清理本次创建的暂存目录。保留原始写入错误。
+			}
+			throw error;
+		}
 	},
 };
 

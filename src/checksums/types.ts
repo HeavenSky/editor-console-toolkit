@@ -22,6 +22,11 @@ export interface ApplyPlan {
 	nextText: string | null;
 }
 
+export interface StagedFile {
+	path: string;
+	ownerSid?: string;
+}
+
 export interface FsSeam {
 	exists(path: string): boolean;
 	readBytes(path: string): Uint8Array;
@@ -35,7 +40,7 @@ export interface FsSeam {
 	acquireLock(path: string): void;
 	removeDir(path: string): void;
 	temporaryDir(parent: string, prefix: string): string;
-	privateStagingDir(parent: string): string;
+	stageFile(parent: string, bytes: Uint8Array): StagedFile;
 }
 
 export type OutcomeKind =

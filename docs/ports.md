@@ -2,11 +2,11 @@
 
 **English** · [简体中文](../zh/docs/ports.md)
 
-This page shows how to find the process that holds a local port, tell it apart from similar ones and terminate it safely. You need a local desktop window of VS Code 1.101 or newer on macOS, Linux or Windows.
+Use Port Toolkit to find the process that holds a local port in a local desktop window of VS Code 1.101 or newer. Termination controls appear only when the native process handle is available.
 
 ## Open the view
 
-Click the Port Toolkit icon in the Activity Bar. The view lists every process listening on a local port, **one row per process, not one row per port**, so the number of rows you tick is always the number of processes that get terminated. The sketch below shows the layout; the real view draws VS Code's own icons in place of these symbols.
+Click the Port Toolkit icon in the Activity Bar. The view shows one row per listening process and groups its port numbers on that row. The example below shows a window with termination controls available.
 
 ```text
 PORT TOOLKIT                            👁  ⊞  ⊟  ⟳  🗑
@@ -22,7 +22,7 @@ PORT TOOLKIT                            👁  ⊞  ⊟  ⟳  🗑
   🔒 Code Helper         6001  ·  the editor itself
 ```
 
-The title bar holds, from left to right: Show System Processes (eye icon, while they are hidden) or Hide System Processes (crossed-out eye icon, while they are shown), Expand All Processes, Collapse All Processes, Refresh Ports (refresh icon) and Kill Checked Processes (trash icon). None of the Port Toolkit commands has a default key.
+The title bar lets you show or hide system processes, expand or collapse all rows, and refresh the list. When termination is available, it also shows Kill Checked Processes (trash icon). Port Toolkit commands have no default shortcuts.
 
 ## Tell processes apart
 
@@ -55,19 +55,16 @@ A filter does not clear your ticks: a process ticked before you filtered stays t
 
 ## Terminate processes
 
-1. Tick the rows you want to stop. Ticks survive the automatic refresh.
+1. Tick the rows you want to stop. Refreshes keep the ticks while the process and selected bindings stay the same.
 2. Run Kill Checked Processes from the title bar. A modal dialog lists exactly what will be terminated.
 3. Confirm. A summary reports how many processes went down and which were skipped.
 
 To stop a single process, use the ✕ that appears when you hover its row.
 
-Each process is first asked to shut down (`SIGTERM`; `taskkill` on Windows) and is force-killed only if it is still alive after `editorConsoleToolkit.ports.killTimeout`. Five safeguards apply:
+Linux sends `SIGTERM` through a pidfd. If the process survives `editorConsoleToolkit.ports.killTimeout`, the extension rechecks the target before sending `SIGKILL` through the same descriptor. Windows stops the process immediately through its handle.
 
-- Child processes are left alone; only the process on the row is signalled.
-- The command line and a process creation marker are read again just before each signal, including the forced kill. If the PID now belongs to a different process — even one running the same command — the row is skipped and reported as skipped. If that check fails or the creation marker is unavailable, the row is reported as failed instead of assumed dead; refresh and try again.
-- The check narrows the reuse race to the instant between reading the identity and delivering the signal; it cannot remove that tiny system-level window.
-- The editor's own processes show a lock icon and have no checkbox. They are found from the live process tree, so this holds in any VS Code–compatible editor.
-- Processes owned by another user are listed but cannot be terminated; the extension never elevates privileges.
+- After opening the handle, the extension checks the creation marker, command line and selected listening addresses. It skips the signal if any of them changed and reports a failure if the checks are unavailable.
+- The handle targets the selected process. Its children, the editor's own processes and processes owned by other users are outside the operation.
 
 ## Tune refresh and filtering
 
@@ -79,6 +76,6 @@ A process counts as a system process when it was started from a system directory
 
 ## Check platform support
 
-Ports are read with tools the OS already has: `lsof` on macOS, `ss` (falling back to `netstat`) on Linux, and PowerShell on Windows. **Only macOS has been verified on real hardware**; the Linux and Windows parsers are covered by tests only, so please [report](https://github.com/HeavenSky/editor-console-toolkit/issues) anything that looks wrong.
+macOS lists ports through `lsof`. Linux lists them through `ss` or `netstat`, and Windows uses PowerShell. Linux termination requires a kernel with pidfd support and `/usr/bin/python3` with both pidfd APIs (Python 3.9 or later). Windows termination requires Windows PowerShell and access to the Win32 process APIs. macOS and environments without the required native support offer a read-only list.
 
 When the system will not say who owns a socket (on Linux this happens without root), the row is still listed with its port and the owner marked unknown, so you at least learn that the port is taken.

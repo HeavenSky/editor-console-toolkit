@@ -201,6 +201,10 @@
 					"when": "false"
 				},
 				{
+					"command": "editorConsoleToolkit.ports.killSelected",
+					"when": "editorConsoleToolkit.ports.canTerminate"
+				},
+				{
 					"command": "editorConsoleToolkit.ports.clearSearch",
 					"when": "false"
 				},
@@ -241,7 +245,7 @@
 				},
 				{
 					"command": "editorConsoleToolkit.ports.killSelected",
-					"when": "view == editorConsoleToolkit.ports.view",
+					"when": "view == editorConsoleToolkit.ports.view && editorConsoleToolkit.ports.canTerminate",
 					"group": "navigation@5"
 				}
 			],

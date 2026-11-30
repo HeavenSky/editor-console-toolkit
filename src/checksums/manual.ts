@@ -1,3 +1,5 @@
+import { isStageOwner, WINDOWS_STAGE_ACL } from "./windowsStage";
+
 export const LOCK_NAME = ".ect-checksums.lock";
 export const PACKAGE_NAME = "package.json";
 
@@ -5,6 +7,7 @@ export interface ManualWrite {
 	root: string;
 	backupName: string;
 	staged: string;
+	stageOwnerSid?: string;
 	operation: "apply" | "restore";
 	packageDigest: string;
 	productDigest: string;
@@ -40,10 +43,13 @@ const POSIX_WRITE = [
 ].join(" ");
 
 function powerShellCommand(plan: ManualWrite): string {
+	if (!isStageOwner(plan.stageOwnerSid))
+		throw new Error("Windows staging owner could not be verified.");
 	const encoded = Buffer.from(JSON.stringify(plan), "utf8").toString("base64");
 	return [
 		"& { $ErrorActionPreference = 'Stop';",
 		`$p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded}')) | ConvertFrom-Json;`,
+		WINDOWS_STAGE_ACL,
 		'function Require-Regular($path) { $item = Get-Item -LiteralPath $path -Force; if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Expected a regular file." } };',
 		'function Check-Hash($path, $digest) { Require-Regular $path; if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $digest) { throw "File changed. Generate a new checksum command." } };',
 		`$product = [IO.Path]::Combine($p.root, 'product.json'); $meta = [IO.Path]::Combine($p.root, '${PACKAGE_NAME}');`,
@@ -52,10 +58,20 @@ function powerShellCommand(plan: ManualWrite): string {
 		'$temp = [IO.Path]::Combine($p.root, ".ect-checksums-" + [Guid]::NewGuid());',
 		"$lockFile = [IO.File]::Open($lock, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None);",
 		"try {",
-		"Check-Hash $meta $p.packageDigest; Check-Hash $product $p.productDigest; Check-Hash $p.staged $p.stagedDigest;",
+		"Check-Hash $meta $p.packageDigest; Check-Hash $product $p.productDigest;",
 		'if ($p.operation -eq "restore") { Check-Hash $backup $p.stagedDigest };',
+		"$stageParent = [IO.Path]::GetDirectoryName($p.staged); Assert-StageDirectoryPath $stageParent;",
+		"Assert-StageAcl $stageParent $p.stageOwnerSid $true; Assert-StageAcl $p.staged $p.stageOwnerSid $false;",
 		'[void][IO.Directory]::CreateDirectory($temp); $next = [IO.Path]::Combine($temp, "next");',
-		"[IO.File]::Copy($p.staged, $next, $false); Check-Hash $next $p.stagedDigest;",
+		"$source = [IO.File]::Open($p.staged, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read);",
+		"try {",
+		"Assert-StageAcl $stageParent $p.stageOwnerSid $true;",
+		"$sourceAcl = if ($PSVersionTable.PSEdition -eq 'Desktop') { $source.GetAccessControl() } else { [IO.FileSystemAclExtensions]::GetAccessControl($source) };",
+		"Assert-StageAccessRules $sourceAcl $p.stageOwnerSid $false;",
+		"$destination = [IO.File]::Open($next, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None);",
+		"try { $source.CopyTo($destination) } finally { $destination.Dispose() }",
+		"} finally { $source.Dispose() };",
+		"Check-Hash $next $p.stagedDigest;",
 		"Check-Hash $meta $p.packageDigest; Check-Hash $product $p.productDigest;",
 		'if ($p.operation -eq "apply") {',
 		"if (Test-Path -LiteralPath $backup) { Require-Regular $backup } else {",

@@ -37,6 +37,8 @@ function blockedLabel(entry: ProcessEntry): string | undefined {
 			return vscode.l10n.t("owner unknown");
 		case "identity-unavailable":
 			return vscode.l10n.t("process identity unavailable, refresh first");
+		case "termination-unavailable":
+			return vscode.l10n.t("process termination is unavailable in this environment");
 		default:
 			return undefined;
 	}
