@@ -158,6 +158,7 @@ it.runIf(process.platform === "win32")(
 			writeFileSync(product, original);
 			writeFileSync(join(root, "package.json"), manifest);
 			const command = (staged: ReturnType<typeof create>) =>
+				"function Get-FileHash { throw 'Get-FileHash is unavailable in this fixture.' }; " +
 				manualCommand("win32", {
 					root,
 					backupName,
