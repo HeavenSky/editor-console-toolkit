@@ -33,7 +33,13 @@ describe("管理员校验和命令", () => {
 		const encoded = /FromBase64String\('([A-Za-z0-9+/=]+)'\)/.exec(command)?.[1];
 		expect(encoded).toBeDefined();
 		expect(JSON.parse(Buffer.from(encoded!, "base64").toString("utf8"))).toEqual(plan);
-		expect(command).toContain("Get-FileHash -LiteralPath");
+		expect(command).not.toMatch(/\bGet-FileHash\b/i);
+		expect(command).toContain("[Security.Cryptography.SHA256]::Create()");
+		expect(command).toContain("[IO.File]::OpenRead($path)");
+		expect(command).toContain(
+			"[BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')"
+		);
+		expect(command).toContain("finally { $stream.Dispose() } } finally { $sha256.Dispose() }");
 		expect(command).toContain("[IO.File]::Replace");
 		expect(command).toContain("Assert-StageAcl $p.staged $p.stageOwnerSid $false");
 		expect(command.indexOf("Assert-StageAcl $p.staged")).toBeLessThan(
