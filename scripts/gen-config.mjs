@@ -41,7 +41,10 @@ function render(entries) {
 		" * NEVER 手改; 修改配置默认值后重跑 `node scripts/gen-config.mjs`, 漂移由 `npm run check` 卡住。",
 		" */",
 		"export const CONFIG_DEFAULTS = {",
-		...entries.map(([key, value]) => `\t${JSON.stringify(key)}: ${JSON.stringify(value)},`),
+		...entries.map(([key, value]) => {
+			const property = /^[A-Za-z_$][\w$]*$/.test(key) ? key : JSON.stringify(key);
+			return `\t${property}: ${JSON.stringify(value)},`;
+		}),
 		"} as const;",
 	];
 	return `${lines.join("\n")}\n`;

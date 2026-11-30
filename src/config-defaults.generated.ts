@@ -3,7 +3,7 @@
  * NEVER 手改; 修改配置默认值后重跑 `node scripts/gen-config.mjs`, 漂移由 `npm run check` 卡住。
  */
 export const CONFIG_DEFAULTS = {
-	"prefix": "🎯🎯🎯 [DEBUG]",
+	prefix: "🎯🎯🎯 [DEBUG]",
 	"ports.refreshInterval": 5000,
 	"ports.killTimeout": 3000,
 	"ports.hideSystemProcesses": true,

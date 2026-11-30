@@ -37,7 +37,7 @@ describe("Windows 校验和暂存", () => {
 		expect(script).toContain("[Security.AccessControl.FileSecurity]::new()");
 		expect(script).toContain("Assert-StageAcl $file $owner.Value $false");
 		expect(script).toContain("Get-StageRules $owner.Value $isDirectory");
-		expect(script).not.toContain("Set-Acl");
+		expect(script).not.toMatch(/\b(?:Get|Set)-Acl\b/i);
 		expect(Buffer.from(options.input, "base64")).toEqual(Buffer.from(bytes));
 		expect(args).not.toContain(options.input);
 		expect(options.timeout).toBeGreaterThan(0);
@@ -55,6 +55,7 @@ describe("Windows 校验和暂存", () => {
 			stagedDigest: "fixture-staged",
 		});
 		expect(command).toContain(WINDOWS_STAGE_ACL);
+		expect(command).not.toMatch(/\b(?:Get|Set)-Acl\b/i);
 		expect(WINDOWS_STAGE_ACL).toContain(
 			"if ($isDirectory) { 'ReadAndExecute' } else { 'Read' }"
 		);
@@ -63,13 +64,16 @@ describe("Windows 校验和暂存", () => {
 		);
 		expect(WINDOWS_STAGE_ACL).toContain("$rule.FileSystemRights -ne $expected[$sid]");
 		expect(WINDOWS_STAGE_ACL).toContain(
-			"Assert-StageAccessRules (Get-Acl -LiteralPath $path) $owner $isDirectory"
+			"Assert-StageAccessRules (Get-StageAccessControl $item) $owner $isDirectory"
+		);
+		expect(WINDOWS_STAGE_ACL).toContain(
+			"$item.GetAccessControl() } else { [IO.FileSystemAclExtensions]::GetAccessControl($item)"
 		);
 		const steps = [
 			"Assert-StageAcl $stageParent $p.stageOwnerSid $true",
 			"Assert-StageAcl $p.staged $p.stageOwnerSid $false",
 			"$source = [IO.File]::Open",
-			"Assert-StageAccessRules $sourceAcl $p.stageOwnerSid $false",
+			"Assert-StageAccessRules (Get-StageAccessControl $source) $p.stageOwnerSid $false",
 			"$source.CopyTo($destination)",
 			"Check-Hash $next $p.stagedDigest",
 			"Check-Hash $meta $p.packageDigest; Check-Hash $product $p.productDigest",
@@ -119,9 +123,9 @@ it.runIf(process.platform === "win32")(
 				[
 					"$ErrorActionPreference = 'Stop';",
 					`$path = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encode(path)}'));`,
-					"$acl = Get-Acl -LiteralPath $path;",
+					"$item = Get-Item -LiteralPath $path -Force; $acl = $item.GetAccessControl();",
 					...changes,
-					"Set-Acl -LiteralPath $path -AclObject $acl;",
+					"$item.SetAccessControl($acl);",
 				].join(" ")
 			);
 		const create = (value: string) => {
