@@ -34,7 +34,7 @@ Run Console Toolkit: Toggle All Console Logs and every log the extension wrote i
 
 ## Stop the process that holds your port
 
-Find the process holding your port in the Activity Bar's Port Toolkit view. Each row shows its working directory and full command line, and `this workspace` helps you find processes from the open workspace. Supported Linux and Windows environments also let you select processes to stop. See [Find and stop processes on your ports](./docs/ports.md).
+Find the process holding your port in the Activity Bar's Port Toolkit view. Each row shows its working directory and full command line, and `this workspace` helps you find processes from the open workspace. Supported Linux and Windows hosts can stop processes through native handles. On macOS, the view lets you inspect port owners. See [Find and stop processes on your ports](./docs/ports.md).
 
 ![Port Toolkit view filtered to the workspace, one row expanded](./media/screenshots/ports.png)
 
@@ -54,7 +54,7 @@ To delete work data instead, run Cleanup Toolkit: Delete Work Data...: uncheck w
 
 ## When not to use it
 
-Inserting and toggling logs does not work in Go, C, C++, shell or the `<script>` blocks of Vue and Svelte files yet; the port, checksum and cleanup features do not depend on the language you write in. For breakpoints and watch expressions, the built-in debugger is the better tool. The port view and the checksum commands have been verified on real hardware only on macOS so far, and the checksum commands refuse to run in Remote windows (SSH, WSL, containers) and on the web.
+Inserting and toggling logs does not work in Go, C, C++, shell or the `<script>` blocks of Vue and Svelte files yet; the port, checksum and cleanup features do not depend on the language you write in. For breakpoints and watch expressions, the built-in debugger is the better tool. Checksum commands require a local desktop window.
 
 ## Learn more
 

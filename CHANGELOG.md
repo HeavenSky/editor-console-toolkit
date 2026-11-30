@@ -2,11 +2,17 @@
 
 **English** · [简体中文](./zh/CHANGELOG.md)
 
-## v0.0.11 2026-11-08 Docs: settings live in one place
+## v0.0.11 2026-11-30 Safer port and checksum operations
 
 ### Changed
 
-- Docs: Port Toolkit settings are no longer duplicated as a table in [the docs](https://github.com/HeavenSky/editor-console-toolkit/blob/HEAD/docs/ports.md); each setting's meaning, accepted range and default is shown in the Settings UI and on the marketplace page's Feature Contributions tab, rendered straight from the extension manifest. No extension behavior changed in this release.
+- Port termination requires a native process handle on supported Linux and Windows hosts. macOS can still list and inspect port owners.
+- Port Toolkit settings display their accepted values and defaults in the Settings UI.
+
+### Fixed
+
+- Windows administrator writeback verifies staging permissions and rejects obsolete checksum commands.
+- Console log insertion and toggling handle more multi-line statements and language-specific syntax.
 
 ## v0.0.10 2026-11-05 Safer process termination
 
