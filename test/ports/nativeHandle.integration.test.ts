@@ -13,7 +13,11 @@ it.runIf(process.platform === "darwin")("macOS 无原生终止入口", async () 
 it.runIf(process.platform === "linux" || process.platform === "win32")(
 	"原生句柄只终止本测试创建的子进程",
 	async context => {
-		if (!(await nativeTerminationAvailable())) {
+		const available = await nativeTerminationAvailable();
+		if (process.env.GITHUB_ACTIONS === "true") {
+			expect(available, "CI 必须提供可用的原生句柄").toBe(true);
+		}
+		if (!available) {
 			context.skip("当前主机缺少可用的原生句柄");
 			return;
 		}
