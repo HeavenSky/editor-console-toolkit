@@ -161,11 +161,10 @@ jobs:
             - name: Check marketplace credentials
               id: secrets
               env:
-                  VSCE_PAT: ${{ secrets.VSCE_PAT }}
-                  OVSX_PAT: ${{ secrets.OVSX_PAT }}
+                  HAS_VSCE_PAT: ${{ secrets.VSCE_PAT != '' }}
+                  HAS_OVSX_PAT: ${{ secrets.OVSX_PAT != '' }}
               run: |
-                  [ -n "$VSCE_PAT" ] && echo "has_vsce_pat=true" >> "$GITHUB_OUTPUT" || echo "has_vsce_pat=false" >> "$GITHUB_OUTPUT"
-                  [ -n "$OVSX_PAT" ] && echo "has_ovsx_pat=true" >> "$GITHUB_OUTPUT" || echo "has_ovsx_pat=false" >> "$GITHUB_OUTPUT"
+                  printf 'has_vsce_pat=%s\nhas_ovsx_pat=%s\n' "$HAS_VSCE_PAT" "$HAS_OVSX_PAT" >> "$GITHUB_OUTPUT"
 
     # 仅在仓库配置了 VSCE_PAT 后运行; 未配置时跳过, 只发 GitHub Release.
     # 用 --packagePath 发布 release job 已校验并附到 Release 的那个 vsix, 不重新构建,
@@ -200,24 +199,28 @@ jobs:
         needs: release
         if: needs.release.outputs.has_ovsx_pat == 'true'
         runs-on: ubuntu-latest
+        timeout-minutes: 15
         steps:
             - uses: actions/checkout@v7
+              with:
+                  ref: ${{ github.workflow_sha }}
+                  persist-credentials: false
 
             - uses: actions/setup-node@v7
               with:
                   node-version-file: .nvmrc
 
+            - name: Install locked Open VSX CLI
+              timeout-minutes: 3
+              run: npm ci --prefix .github/open-vsx --ignore-scripts
+
             - uses: actions/download-artifact@v8
               with:
                   name: ${{ needs.release.outputs.vsix_name }}
 
-            # ovsx 刻意不进 devDependencies, 因此这个 job 也不装依赖: 它只被这一步用到, 而这一步
-            # 只在配了 OVSX_PAT 时才跑. 写进 devDependencies 会让所有开发者与所有 job 都为一个
-            # 多数派生仓库根本不发布的市场付安装成本. marketplace job 不同 —— vsce 是打包环节
-            # 的既有依赖, 本来就装.
-            # 代价是 `--yes` 会在发布时现拉一个版本; 介意的仓库把它改成 `ovsx@<大版本>` 约束一下.
             - name: Publish to Open VSX
+              timeout-minutes: 5
               env:
                   OVSX_PAT: ${{ secrets.OVSX_PAT }}
                   VSIX_NAME: ${{ needs.release.outputs.vsix_name }}
-              run: npx --yes ovsx publish "$VSIX_NAME"
+              run: .github/open-vsx/node_modules/.bin/ovsx publish "$VSIX_NAME"
